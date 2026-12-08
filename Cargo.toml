@@ -1,0 +1,27 @@
+[package]
+name = "porthub"
+version = "1.0.0"
+edition = "2024"
+description = "Installs, updates and starts the community GTA VI compatibility projects from your own console dump"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "x11"] }
+egui = { version = "0.38.0", features = ["monochrome_emoji_fonts"] }
+hex = "0.4.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+ureq = { version = "3.6.0", features = ["json", "platform-verifier"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+[target."cfg(windows)".dependencies]
+rfd = "0.18.0"
+windows = { version = "0.101.0", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D12", "Win32_Graphics_Direct3D", "Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

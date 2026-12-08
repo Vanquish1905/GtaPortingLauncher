@@ -1,0 +1,37 @@
+# Builds PortHub.exe on every push to main and publishes it as the "latest"
+# release, so the newest .exe is always one click away on the Releases page.
+name: Build PortHub
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test --release
+      - name: Build
+        run: cargo build --release
+      - name: Rename
+        shell: pwsh
+        run: Copy-Item target/release/porthub.exe PortHub.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PortHub
+          path: PortHub.exe
+      - name: Publish the latest release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $hash = (Get-FileHash PortHub.exe -Algorithm SHA256).Hash
+          gh release delete latest --yes --cleanup-tag 2>$null
+          gh release create latest PortHub.exe --title "PortHub (latest build)" --notes "Built from $env:GITHUB_SHA. SHA-256 of PortHub.exe: $hash"
