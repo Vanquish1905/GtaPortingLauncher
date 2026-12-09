@@ -4,7 +4,6 @@ version = "1.0.0"
 edition = "2024"
 license = "MIT"
 description = "Installs, updates and starts the community GTA VI compatibility projects from your own console dump"
-license = "GPL-3.0-or-later"
 
 [dependencies]
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "x11"] }
