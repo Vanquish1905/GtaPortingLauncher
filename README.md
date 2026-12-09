@@ -22,7 +22,20 @@ version of GTA VI on a PC. It is one `.exe` with nothing to install. It:
   Releases page, downloads it, checks its SHA-256, and restarts. (This needs the repository to
   be public: a private repository's releases can't be read without signing in.)
 - **starts the game** with your game folder, as Xbox Series X or Series S (picked from your
-  video memory, or by you), or opens a project's own launcher.
+  video memory, or by you), or opens a project's own launcher. Launch options let you choose the
+  program and its arguments (`{game_exe}`, `{game_dir}`, `{console}`), and a desktop shortcut
+  starts a project straight away;
+- **sets up ports shared as a zip** (the Gimmzy port on Fluxer, or any port you add with
+  **+ Add a port**): **Get it** opens the port's page, you download the zip in your browser, and
+  PortHub notices it in your Downloads folder once the download is finished and sets it up. You
+  can also choose a zip, .7z or .exe by hand (**Install from zip…**, on every project). A file that
+  holds game files (`game_scarlett_master.exe` or `.rpf` archives) is refused;
+- **finds the Windows build even when a release names it oddly**: if no file matches a project's
+  usual naming, PortHub takes the likeliest Windows package (test builds too), and the Version card
+  lists every file of the newest releases to choose from;
+- **has a Settings page**: what PortHub does when a game starts, update checks while open, test
+  builds, the Downloads folder and whether to tidy zips away, backups to keep, window size,
+  the painted scenes, the folders, and play time per project.
 
 ## Your own copy only
 
@@ -44,6 +57,7 @@ archives). It never downloads game files and does not help to get them.
 | bandaid | [dasidk/bandaid](https://github.com/dasidk/bandaid) | source only for now; installable as soon as it publishes a Windows build |
 | VODKA | [skuza-oss/vodka](https://github.com/skuza-oss/vodka) | NVIDIA (DLSS frame generation on RTX 20-50) or AMD; opens its own launcher |
 | Ocean Drive | [SpaYco/OceanDrive on oceanport.site](https://oceanport.site/SpaYco/OceanDrive) | NVIDIA RTX; its own server, each download checked against its `stable.json` SHA-256 |
+| Gimmzy port | its [Fluxer channel](https://fluxer.com/channels/1579033846467272705/1579054254868402179) | shared as a zip only: PortHub picks it up from your Downloads |
 | VIctory xmem | [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) | Linux + AMD only; shown with its install command |
 
 Each project belongs to its authors and is free software (GPL). PortHub is not affiliated with

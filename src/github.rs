@@ -72,14 +72,46 @@ pub fn checksum_for(text: &str, name: &str) -> Option<String> {
     })
 }
 
+/// An agent that checks certificates against Windows' own store (so
+/// antivirus programs that look into HTTPS keep working).
 pub fn agent() -> ureq::Agent {
+    agent_with(ureq::tls::RootCerts::PlatformVerifier)
+}
+
+/// The same, checking against the browsers' list of certificate
+/// authorities built into PortHub: for servers Windows' own check turns
+/// down (some certificates without the revocation data Windows asks for).
+fn agent_webpki() -> ureq::Agent {
+    agent_with(ureq::tls::RootCerts::WebPki)
+}
+
+/// A GET, tried with Windows' certificate check and, if the connection
+/// itself failed, once more with the built-in list.
+pub fn get(url: &str, accept: Option<&str>) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    let call = |a: ureq::Agent| {
+        let mut r = a.get(url);
+        if let Some(acc) = accept {
+            r = r.header("Accept", acc);
+        }
+        r.call()
+    };
+    match call(agent()) {
+        Err(e) if !matches!(e, ureq::Error::StatusCode(_)) => call(agent_webpki()).map_err(|e2| match e2 {
+            ureq::Error::StatusCode(_) => e2,
+            _ => e,
+        }),
+        r => r,
+    }
+}
+
+fn agent_with(roots: ureq::tls::RootCerts) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(None)
         .timeout_connect(Some(std::time::Duration::from_secs(20)))
         .user_agent(concat!("PortHub/", env!("CARGO_PKG_VERSION")))
         // Windows' own certificate store: antivirus programs that look into
         // HTTPS put their certificate there, and downloads keep working.
-        .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
+        .tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build())
         .build()
         .into()
 }
@@ -87,11 +119,11 @@ pub fn agent() -> ureq::Agent {
 pub fn releases(p: &Project) -> Result<Vec<Release>, String> {
     let url = p.api_releases();
     let host = p.host_name();
-    let mut resp = agent()
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .call()
+    if url.is_empty() {
+        return Ok(vec![]);
+    }
+    let accept = if p.host == crate::catalog::Host::GitHub { "application/vnd.github+json" } else { "application/json" };
+    let mut resp = get(&url, Some(accept))
         .map_err(|e| match e {
             ureq::Error::StatusCode(403) | ureq::Error::StatusCode(429) => {
                 format!("{host} refused for now (hourly limit); try again later.")
@@ -102,8 +134,45 @@ pub fn releases(p: &Project) -> Result<Vec<Release>, String> {
     resp.body_mut().read_json::<Vec<Release>>().map_err(|e| format!("Unexpected answer from {host}: {e}"))
 }
 
-/// The newest release with a file for this PC.
+/// The newest release with a file for this PC: by the project's rules,
+/// then (where the rules find none) the same with test builds, then any
+/// Windows package by a looser look.
 pub fn pick(releases: &[Release], rules: &[String], prereleases: bool) -> Option<Pick> {
+    let strict = |a: &Asset| score_asset(&a.name, rules);
+    let loose = |a: &Asset| crate::catalog::score_lenient(&a.name);
+    pick_by(releases, prereleases, &strict)
+        .or_else(|| pick_by(releases, true, &strict))
+        .or_else(|| pick_by(releases, prereleases, &loose))
+        .or_else(|| pick_by(releases, true, &loose))
+}
+
+/// The installable files of the newest releases, for choosing by hand.
+pub fn files(releases: &[Release]) -> Vec<(Release, Asset)> {
+    releases
+        .iter()
+        .filter(|r| !r.draft)
+        .take(4)
+        .flat_map(|r| {
+            r.assets.iter().filter(|a| crate::catalog::is_package(&a.name)).map(move |a| (r.clone(), a.clone()))
+        })
+        .collect()
+}
+
+/// A pick of a given release file.
+pub fn pick_file(r: &Release, a: &Asset) -> Pick {
+    Pick {
+        tag: r.tag_name.clone(),
+        title: r.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| r.tag_name.clone()),
+        prerelease: r.prerelease,
+        published: r.published_at.clone().unwrap_or_default().chars().take(10).collect(),
+        page: r.html_url.clone(),
+        notes: r.body.clone().unwrap_or_default(),
+        checksums: r.assets.iter().find(|x| is_checksums(&x.name)).cloned(),
+        asset: a.clone(),
+    }
+}
+
+fn pick_by(releases: &[Release], prereleases: bool, score: &dyn Fn(&Asset) -> Option<i32>) -> Option<Pick> {
     releases
         .iter()
         .filter(|r| !r.draft && (prereleases || !r.prerelease))
@@ -111,7 +180,7 @@ pub fn pick(releases: &[Release], rules: &[String], prereleases: bool) -> Option
             let asset = r
                 .assets
                 .iter()
-                .filter_map(|a| score_asset(&a.name, rules).map(|s| (s, a)))
+                .filter_map(|a| score(a).map(|s| (s, a)))
                 .max_by_key(|(s, _)| *s)?
                 .1
                 .clone();
@@ -144,7 +213,7 @@ pub struct SelfUpdate {
 
 pub fn self_update() -> Result<SelfUpdate, String> {
     let url = format!("https://api.github.com/repos/{SELF_REPO}/releases/tags/latest");
-    let mut resp = agent().get(&url).header("Accept", "application/vnd.github+json").call().map_err(|e| match e {
+    let mut resp = get(&url, Some("application/vnd.github+json")).map_err(|e| match e {
         ureq::Error::StatusCode(404) => "PortHub's own releases can't be seen (is its repository public?)".to_string(),
         e => format!("Could not reach GitHub: {e}"),
     })?;

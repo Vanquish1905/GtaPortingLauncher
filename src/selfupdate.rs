@@ -29,7 +29,7 @@ pub fn clean_up() {
 
 pub fn download_and_restart(u: &SelfUpdate, progress: &Shared) -> Result<(), String> {
     let (exe, new, old) = paths()?;
-    let mut resp = github::agent().get(&u.asset.browser_download_url).call().map_err(|e| format!("Download failed: {e}"))?;
+    let mut resp = github::get(&u.asset.browser_download_url, None).map_err(|e| format!("Download failed: {e}"))?;
     let mut reader = resp.body_mut().as_reader();
     let mut out = std::fs::File::create(&new).map_err(|e| format!("Could not write beside PortHub ({e}). Is its folder read-only?"))?;
     let mut h = Sha256::new();

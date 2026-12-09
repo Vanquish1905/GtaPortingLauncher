@@ -38,16 +38,12 @@ fn safe_name(tag: &str) -> String {
 }
 
 pub fn install(p: &Project, pick: &Pick, previous: Option<&Installed>, progress: &Shared) -> Result<Installed, String> {
-    let ports = config::ports_dir().join(p.id);
     let downloads = config::home().join("downloads");
     fs::create_dir_all(&downloads).map_err(|e| format!("Could not make {}: {e}", downloads.display()))?;
 
     // 1. Download, hashing as it comes.
     let part = downloads.join(format!("{}.part", safe_name(&pick.asset.name)));
-    let mut resp = github::agent()
-        .get(&pick.asset.browser_download_url)
-        .call()
-        .map_err(|e| format!("Download failed: {e}"))?;
+    let mut resp = github::get(&pick.asset.browser_download_url, None).map_err(|e| format!("Download failed: {e}"))?;
     let total = resp
         .headers()
         .get("content-length")
@@ -80,7 +76,7 @@ pub fn install(p: &Project, pick: &Pick, previous: Option<&Installed>, progress:
     // The hash the host keeps for the file, else the one the release lists.
     let expected = pick.asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase).or_else(|| {
         let list = pick.checksums.as_ref()?;
-        let text = github::agent().get(&list.browser_download_url).call().ok()?.body_mut().read_to_string().ok()?;
+        let text = github::get(&list.browser_download_url, None).ok()?.body_mut().read_to_string().ok()?;
         github::checksum_for(&text, &pick.asset.name)
     });
     if let Some(d) = &expected
@@ -90,36 +86,160 @@ pub fn install(p: &Project, pick: &Pick, previous: Option<&Installed>, progress:
         return Err("The download does not match the SHA-256 its project published. Nothing was installed.".into());
     }
 
+    let tag = pick.tag.clone();
+    let verified = expected.is_some();
+    install_file(p, &part, &tag, &pick.asset.name, sha, verified, previous, progress)
+}
+
+/// Hashes a file the player already has (a zip they downloaded by hand).
+pub fn hash_file(path: &Path) -> Result<String, String> {
+    let mut f = fs::File::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+/// A version name for a file without a release: its name, minus the extension.
+pub fn tag_from_file(path: &Path) -> String {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("manual");
+    let mut t = safe_name(stem);
+    if t.is_empty() {
+        t = "manual".into();
+    }
+    t
+}
+
+/// Sets up a port from a file the player picked or downloaded by hand. The
+/// file itself is left alone (copied, not moved).
+pub fn install_local(p: &Project, file: &Path, previous: Option<&Installed>, progress: &Shared) -> Result<Installed, String> {
+    set(progress, "Reading the file", 0, 1);
+    let name = file.file_name().and_then(|n| n.to_str()).ok_or("That file has no usable name.")?.to_string();
+    if !crate::catalog::is_package(&name) {
+        return Err(format!("{name} is not a .zip, .7z or .exe file."));
+    }
+    let sha = hash_file(file)?;
+    let work = config::home().join("downloads");
+    fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let copy = work.join(format!("{}.part", safe_name(&name)));
+    set(progress, "Copying", 0, 1);
+    fs::copy(file, &copy).map_err(|e| format!("Could not copy {}: {e}", file.display()))?;
+    let mut tag = tag_from_file(file);
+    if let Some(prev) = previous
+        && prev.tag == tag
+        && prev.sha256 != sha
+    {
+        tag = format!("{tag}-{}", &sha[..8]);
+    }
+    install_file(p, &copy, &tag, &name, sha, false, previous, progress)
+}
+
+fn is_game_file(name: &str) -> bool {
+    let n = name.replace('\\', "/").to_ascii_lowercase();
+    let base = n.rsplit('/').next().unwrap_or(&n);
+    base == crate::game::GAME_EXE || base.ends_with(".rpf")
+}
+
+fn holds_game_files(dir: &Path) -> bool {
+    fn walk(dir: &Path, depth: u32) -> bool {
+        let Ok(rd) = fs::read_dir(dir) else { return false };
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                if depth < 6 && walk(&path, depth + 1) {
+                    return true;
+                }
+            } else if is_game_file(&e.file_name().to_string_lossy()) {
+                return true;
+            }
+        }
+        false
+    }
+    walk(dir, 0)
+}
+
+const GAME_FILES: &str = "This file holds game files (game_scarlett_master.exe or .rpf archives). \
+PortHub only sets up ports; the game must come from your own legal dump. Nothing was installed.";
+
+/// Unpacks a downloaded or picked file (`part`, consumed) into the port's
+/// folder, then carries the player's things over from the version before.
+#[allow(clippy::too_many_arguments)]
+pub fn install_file(
+    p: &Project,
+    part: &Path,
+    tag: &str,
+    asset_name: &str,
+    sha: String,
+    verified: bool,
+    previous: Option<&Installed>,
+    progress: &Shared,
+) -> Result<Installed, String> {
+    let ports = config::ports_dir().join(p.id);
+    fs::create_dir_all(&ports).map_err(|e| format!("Could not make {}: {e}", ports.display()))?;
+    let lower = asset_name.to_ascii_lowercase();
+
     // 3. Unpack into a fresh folder beside any older version.
-    let dest = ports.join(safe_name(&pick.tag));
-    let staging = ports.join(format!("{}.unpacking", safe_name(&pick.tag)));
+    let dest = ports.join(safe_name(tag));
+    let staging = ports.join(format!("{}.unpacking", safe_name(tag)));
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging).map_err(|e| format!("Could not make {}: {e}", staging.display()))?;
-    if pick.asset.name.to_ascii_lowercase().ends_with(".zip") {
-        set(progress, "Unpacking", 0, 1);
-        let f = fs::File::open(&part).map_err(|e| e.to_string())?;
-        let mut zip = zip::ZipArchive::new(f).map_err(|e| format!("The download is not a readable zip: {e}"))?;
-        zip.extract(&staging).map_err(|e| format!("Unpacking failed: {e}"))?;
-        let _ = fs::remove_file(&part);
-    } else {
-        let name = Path::new(&pick.asset.name).file_name().map(|n| n.to_owned()).unwrap_or_default();
-        fs::rename(&part, staging.join(&name))
-            .or_else(|_| fs::copy(&part, staging.join(&name)).map(|_| ()))
-            .map_err(|e| format!("Could not place {}: {e}", pick.asset.name))?;
-        let _ = fs::remove_file(&part);
-    }
-    if find_program(&staging, p.programs).is_none() && find_program(&staging, p.own_launchers).is_none() {
+    let fail = |msg: String| {
         let _ = fs::remove_dir_all(&staging);
+        let _ = fs::remove_file(part);
+        Err(msg)
+    };
+    if lower.ends_with(".zip") {
+        set(progress, "Unpacking", 0, 1);
+        let f = fs::File::open(part).map_err(|e| e.to_string())?;
+        let mut zip = match zip::ZipArchive::new(f) {
+            Ok(z) => z,
+            Err(e) => return fail(format!("The file is not a readable zip: {e}")),
+        };
+        if zip.file_names().any(|n| n.is_ok_and(|n| is_game_file(&n))) {
+            return fail(GAME_FILES.into());
+        }
+        if let Err(e) = zip.extract(&staging) {
+            return fail(format!("Unpacking failed: {e}"));
+        }
+        let _ = fs::remove_file(part);
+    } else if lower.ends_with(".7z") {
+        set(progress, "Unpacking", 0, 1);
+        if let Err(e) = sevenz_rust2::decompress_file(part, &staging) {
+            return fail(format!("Unpacking the .7z failed: {e}"));
+        }
+        let _ = fs::remove_file(part);
+        if holds_game_files(&staging) {
+            return fail(GAME_FILES.into());
+        }
+    } else {
+        let name = Path::new(asset_name).file_name().map(|n| n.to_owned()).unwrap_or_default();
+        if is_game_file(&name.to_string_lossy()) {
+            return fail(GAME_FILES.into());
+        }
+        if let Err(e) = fs::rename(part, staging.join(&name)).or_else(|_| fs::copy(part, staging.join(&name)).map(|_| ())) {
+            return fail(format!("Could not place {asset_name}: {e}"));
+        }
+        let _ = fs::remove_file(part);
+    }
+    let found = find_program(&staging, p.programs).is_some()
+        || find_program(&staging, p.own_launchers).is_some()
+        || (matches!(p.launch, crate::catalog::Launch::Auto) && !crate::launch::executables(&staging).is_empty());
+    if !found {
+        let _ = fs::remove_dir_all(&staging);
+        let wanted = if p.programs.is_empty() { "a program (.exe)".to_string() } else { p.programs.join(" or ") };
         return Err(format!(
-            "The release file {} does not hold {}. The project may have changed how it ships; \
-             PortHub left your current version as it was.",
-            pick.asset.name,
-            p.programs.join(" or ")
+            "{asset_name} does not hold {wanted}. It may be the wrong file, or the project changed how it ships; \
+             PortHub left your current version as it was."
         ));
     }
     let _ = fs::remove_dir_all(&dest);
     fs::rename(&staging, &dest).map_err(|e| format!("Could not finish the install: {e}"))?;
-
     // 4. Carry over what the player made with the version before.
     if let Some(prev) = previous
         && prev.dir != dest
@@ -148,7 +268,7 @@ pub fn install(p: &Project, pick: &Pick, previous: Option<&Installed>, progress:
         let _ = fs::remove_dir_all(&prev.dir);
     }
 
-    Ok(Installed { tag: pick.tag.clone(), dir: dest, asset: pick.asset.name.clone(), sha256: sha, verified: expected.is_some(), installed_at: config::now() })
+    Ok(Installed { tag: tag.to_string(), dir: dest, asset: asset_name.to_string(), sha256: sha, verified, installed_at: config::now() })
 }
 
 /// Moves `from` into `to`; where both have a file, `from`'s (the player's) wins.
@@ -230,7 +350,10 @@ pub fn find_program(dir: &Path, names: &[&str]) -> Option<PathBuf> {
 /// The folder a package is started from: the one holding `configure.cmd`
 /// or `bin\`, else the program's own.
 pub fn package_root(dir: &Path, p: &Project) -> Option<PathBuf> {
-    let prog = find_program(dir, p.programs).or_else(|| find_program(dir, p.own_launchers))?;
+    let prog = find_program(dir, p.programs).or_else(|| find_program(dir, p.own_launchers)).or_else(|| {
+        // A port PortHub has no recipe for: the folder of its main program.
+        (p.launch == crate::catalog::Launch::Auto).then(|| crate::launch::executables(dir).into_iter().next()).flatten()
+    })?;
     let parent = prog.parent()?.to_path_buf();
     if parent.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")) {
         return parent.parent().map(Path::to_path_buf);
@@ -241,6 +364,58 @@ pub fn package_root(dir: &Path, p: &Project) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn zip_with(path: &Path, files: &[(&str, &[u8])]) {
+        let mut z = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        for (name, data) in files {
+            z.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(data).unwrap();
+        }
+        z.finish().unwrap();
+    }
+
+    /// A port's zip from Downloads is set up, updated from a newer zip with the
+    /// save carried over, and a zip holding game files is refused.
+    #[test]
+    fn a_zip_from_downloads_is_set_up_and_game_files_are_refused() {
+        let _guard = config::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("porthub-zip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        unsafe { std::env::set_var("LOCALAPPDATA", home.join("local")) };
+        config::set_ports_root(None);
+        let dl = home.join("Downloads");
+        fs::create_dir_all(&dl).unwrap();
+        let p = crate::catalog::find("gimmzy").unwrap();
+        let progress: Shared = Default::default();
+
+        let v1 = dl.join("GimmzyPort-v1.zip");
+        zip_with(&v1, &[("GimmzyPort/GimmzyLauncher.exe", b"MZ1"), ("GimmzyPort/readme.txt", b"hi")]);
+        let first = install_local(p, &v1, None, &progress).expect("first");
+        assert_eq!(first.tag, "GimmzyPort-v1");
+        assert!(v1.is_file(), "the player's zip is left alone");
+        assert_eq!(crate::launch::executables(&first.dir).len(), 1);
+        let root = package_root(&first.dir, p).unwrap_or(first.dir.clone());
+        fs::create_dir_all(root.join("data/7952987A/saves")).unwrap();
+        fs::write(root.join("data/7952987A/saves/slot0"), b"save").unwrap();
+
+        let v2 = dl.join("GimmzyPort-v2.zip");
+        zip_with(&v2, &[("GimmzyPort/GimmzyLauncher.exe", b"MZ2")]);
+        let second = install_local(p, &v2, Some(&first), &progress).expect("update");
+        let root2 = package_root(&second.dir, p).unwrap_or(second.dir.clone());
+        assert_eq!(fs::read(root2.join("data/7952987A/saves/slot0")).unwrap(), b"save");
+        assert!(!first.dir.exists());
+
+        let bad = dl.join("GimmzyPort-full.zip");
+        zip_with(&bad, &[("GimmzyLauncher.exe", b"MZ"), ("game/game_scarlett_master.exe", b"MZ")]);
+        let e = install_local(p, &bad, Some(&second), &progress).unwrap_err();
+        assert!(e.contains("game files"), "{e}");
+        assert!(second.dir.exists(), "a refused zip leaves the install as it was");
+
+        let empty = dl.join("notes.zip");
+        zip_with(&empty, &[("readme.txt", b"hi")]);
+        assert!(install_local(p, &empty, Some(&second), &progress).is_err());
+        let _ = fs::remove_dir_all(&home);
+    }
 
     /// Installs Darner's real release file twice (an install, then an update
     /// over it), and checks that a save made in between comes along.

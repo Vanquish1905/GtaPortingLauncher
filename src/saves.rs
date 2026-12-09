@@ -6,7 +6,7 @@
 //! a library copy of them. Before a project starts, the library's save is
 //! copied into that project; after the game closes, the project's save is
 //! copied back. Nothing is ever overwritten without a backup first, and the
-//! newest backups are kept (oldest pruned beyond `KEEP`).
+//! newest backups are kept (as many as the settings say).
 
 use std::fs;
 use std::io;
@@ -22,7 +22,6 @@ use crate::install;
 /// The title's id: the folder its saves live in.
 pub const TITLE: &str = "7952987A";
 const PARTS: [&str; 2] = ["saves", "storage"];
-const KEEP: usize = 40;
 
 /// The project's data folder (the one holding `7952987A`).
 pub fn data_dir(p: &Project, inst: Option<&Installed>) -> Option<PathBuf> {
@@ -187,7 +186,7 @@ pub fn list_backups(cfg: &Config) -> Vec<Backup> {
 }
 
 fn prune(cfg: &Config) {
-    for b in list_backups(cfg).into_iter().skip(KEEP) {
+    for b in list_backups(cfg).into_iter().skip(cfg.backups_keep.max(5)) {
         let _ = fs::remove_dir_all(b.dir);
     }
 }

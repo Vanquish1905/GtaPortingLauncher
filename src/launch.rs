@@ -16,14 +16,50 @@ pub struct Plan {
     pub console: bool,
 }
 
-pub fn plan(p: &Project, installed_dir: &Path, game_exe: &Path, series_s: bool, skip_intro: bool, own_launcher: bool) -> Result<Plan, String> {
+/// What the player set for one project in Settings: the program to start and
+/// the arguments to give it (with {game_exe}, {game_dir} and {console}).
+#[derive(Default, Clone, Copy)]
+pub struct Custom<'a> {
+    pub program: Option<&'a str>,
+    pub args: Option<&'a str>,
+}
+
+pub fn plan(
+    p: &Project,
+    installed_dir: &Path,
+    game_exe: &Path,
+    series_s: bool,
+    skip_intro: bool,
+    own_launcher: bool,
+    custom: Custom,
+) -> Result<Plan, String> {
     let root = package_root(installed_dir, p).unwrap_or_else(|| installed_dir.to_path_buf());
     let game = game_exe.to_string_lossy().to_string();
     let game_dir = game_exe.parent().unwrap_or(Path::new(".")).to_path_buf();
 
     // The larp packages (and their configure.cmd) read the game's folder from here.
-    if p.launch == Launch::LayerCli {
+    if matches!(p.launch, Launch::LayerCli | Launch::Auto) {
         let _ = std::fs::write(root.join("game-dir.txt"), format!("{}\r\n", game_dir.display()));
+    }
+
+    // The player's own choice wins over anything PortHub works out.
+    let chosen = custom.program.filter(|s| !s.trim().is_empty()).map(|rel| installed_dir.join(rel)).filter(|p| p.is_file());
+    if chosen.is_some() || custom.args.is_some_and(|a| !a.trim().is_empty()) {
+        let exe = match chosen {
+            Some(e) => e,
+            None => default_program(p, installed_dir)?,
+        };
+        let console = if series_s { "series-s" } else { "series-x" };
+        let args = match custom.args.filter(|a| !a.trim().is_empty()) {
+            Some(t) => split_args(
+                &t.replace("{game_exe}", &game).replace("{game_dir}", &game_dir.display().to_string()).replace("{console}", console),
+            ),
+            None => vec![],
+        };
+        let cwd = exe.parent().unwrap_or(&root).to_path_buf();
+        let mut plan = command_for(&exe, args, cwd, vec![("GAME_DIR".into(), game_dir.display().to_string())]);
+        plan.console = plan.console || is_layer(&exe);
+        return Ok(plan);
     }
 
     if own_launcher || p.launch == Launch::OwnLauncher {
@@ -35,52 +71,171 @@ pub fn plan(p: &Project, installed_dir: &Path, game_exe: &Path, series_s: bool, 
     match p.launch {
         Launch::Darner => {
             let exe = find_program(installed_dir, p.programs).ok_or("darner.exe is missing from the install. Use Repair.")?;
-            let mut args = vec!["play".to_string(), game];
-            if series_s {
-                args.push("--series-s".into());
-            }
-            Ok(Plan { cwd: exe.parent().unwrap().to_path_buf(), program: exe, args, env: vec![], console: true })
+            Ok(darner(exe, game, series_s))
         }
         Launch::LayerCli => {
-            // The package's own start scripts know its switches best.
-            let script = root.join(if series_s { "series-s.cmd" } else { "series-x.cmd" });
-            if script.is_file() && root.join("bin").join("launch.ps1").is_file() {
-                let mut args = vec![];
-                if !skip_intro {
-                    args.push("-Intro".to_string());
-                }
-                return Ok(command_for(&script, args, root, vec![]));
+            if let Some(plan) = scripts(&root, series_s, skip_intro) {
+                return Ok(plan);
             }
             let exe = find_program(installed_dir, p.programs)
                 .ok_or_else(|| format!("{} is missing from the install. Use Repair.", p.programs.join(" / ")))?;
-            let bin = exe.parent().unwrap().to_path_buf();
-            let mut args = vec!["run".to_string(), game, "--execute".into(), "--console".into()];
-            args.push(if series_s { "series-s" } else { "series-x" }.into());
-            if skip_intro {
-                args.push("--".into());
-                args.push("-skipToIIS".into());
-            }
-            let mut env = vec![];
-            if exe.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with("larp")) {
-                env.push(("LARP_CACHE_DIR".into(), root.join("cache").display().to_string()));
-                env.push(("LARP_DATA_DIR".into(), root.join("data").display().to_string()));
-                if bin.join("dlss").is_dir() {
-                    env.push(("LARP_DLSS_PATH".into(), bin.join("dlss").display().to_string()));
-                }
-                if bin.join("fsr").is_dir() {
-                    env.push(("LARP_FSR_PATH".into(), bin.join("fsr").display().to_string()));
-                }
-            }
-            Ok(Plan { program: exe, args, cwd: root, env, console: true })
+            Ok(layer(exe, root, game, series_s, skip_intro))
         }
         Launch::OceanDrive => {
             let exe = find_program(installed_dir, p.programs).ok_or("OceanDrive.exe is missing from the install. Use Repair.")?;
-            let args = vec!["--game".to_string(), game_dir.display().to_string(), "--play".into()];
-            Ok(Plan { cwd: exe.parent().unwrap().to_path_buf(), program: exe, args, env: vec![], console: false })
+            Ok(ocean(exe, &game_dir))
+        }
+        Launch::Auto => {
+            // A port PortHub knows nothing about: look at what it ships.
+            if let Some(exe) = find_program(installed_dir, &["darner.exe"]) {
+                return Ok(darner(exe, game, series_s));
+            }
+            if let Some(plan) = scripts(&root, series_s, skip_intro) {
+                return Ok(plan);
+            }
+            if let Some(exe) = find_program(installed_dir, &["OceanDrive.exe"]) {
+                return Ok(ocean(exe, &game_dir));
+            }
+            let exes = executables(installed_dir);
+            if let Some(exe) = exes.iter().find(|e| is_layer(e)) {
+                return Ok(layer(exe.clone(), root, game, series_s, skip_intro));
+            }
+            let exe = default_program(p, installed_dir)?;
+            let cwd = exe.parent().unwrap_or(&root).to_path_buf();
+            Ok(command_for(&exe, vec![], cwd, vec![("GAME_DIR".into(), game_dir.display().to_string())]))
         }
         Launch::OwnLauncher => unreachable!(),
         Launch::LinuxOnly => Err(format!("{} runs on Linux only.", p.name)),
     }
+}
+
+fn darner(exe: PathBuf, game: String, series_s: bool) -> Plan {
+    let mut args = vec!["play".to_string(), game];
+    if series_s {
+        args.push("--series-s".into());
+    }
+    Plan { cwd: exe.parent().unwrap().to_path_buf(), program: exe, args, env: vec![], console: true }
+}
+
+fn ocean(exe: PathBuf, game_dir: &Path) -> Plan {
+    let args = vec!["--game".to_string(), game_dir.display().to_string(), "--play".into()];
+    Plan { cwd: exe.parent().unwrap().to_path_buf(), program: exe, args, env: vec![], console: false }
+}
+
+/// The larp packages' own start scripts know their switches best.
+fn scripts(root: &Path, series_s: bool, skip_intro: bool) -> Option<Plan> {
+    let script = root.join(if series_s { "series-s.cmd" } else { "series-x.cmd" });
+    if script.is_file() && root.join("bin").join("launch.ps1").is_file() {
+        let mut args = vec![];
+        if !skip_intro {
+            args.push("-Intro".to_string());
+        }
+        return Some(command_for(&script, args, root.to_path_buf(), vec![]));
+    }
+    None
+}
+
+fn layer(exe: PathBuf, root: PathBuf, game: String, series_s: bool, skip_intro: bool) -> Plan {
+    let bin = exe.parent().unwrap().to_path_buf();
+    let mut args = vec!["run".to_string(), game, "--execute".into(), "--console".into()];
+    args.push(if series_s { "series-s" } else { "series-x" }.into());
+    if skip_intro {
+        args.push("--".into());
+        args.push("-skipToIIS".into());
+    }
+    let mut env = vec![];
+    let name = exe.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if name.starts_with("larp") || name.starts_with("vodka") {
+        env.push(("LARP_CACHE_DIR".into(), root.join("cache").display().to_string()));
+        env.push(("LARP_DATA_DIR".into(), root.join("data").display().to_string()));
+        if bin.join("dlss").is_dir() {
+            env.push(("LARP_DLSS_PATH".into(), bin.join("dlss").display().to_string()));
+        }
+        if bin.join("fsr").is_dir() {
+            env.push(("LARP_FSR_PATH".into(), bin.join("fsr").display().to_string()));
+        }
+    }
+    Plan { program: exe, args, cwd: root, env, console: true }
+}
+
+/// A translation layer, as opposed to a launcher window: it takes `run <game>`.
+fn is_layer(exe: &Path) -> bool {
+    let n = exe.file_stem().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    !n.contains("launcher")
+        && !n.contains("setup")
+        && ["larp", "victory", "revictory", "vodka", "bandaid", "xmem", "foxhound"].iter().any(|k| n.starts_with(k))
+}
+
+/// Every program in an install (up to four folders deep), launchers first.
+pub fn executables(dir: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                if depth < 4 {
+                    walk(&path, depth + 1, out);
+                }
+            } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(dir, 0, &mut out);
+    out.retain(|e| {
+        let n = e.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        !["unins", "vc_redist", "vcredist", "dxsetup", "crashpad", "crash_handler", "updater"].iter().any(|k| n.contains(k))
+    });
+    out.sort_by_key(|e| {
+        let n = e.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        let depth = e.components().count();
+        (if n.contains("launcher") { 0 } else if is_layer(e) { 1 } else { 2 }, depth, n)
+    });
+    out
+}
+
+/// The program PortHub would start for a port it has no recipe for.
+fn default_program(p: &Project, dir: &Path) -> Result<PathBuf, String> {
+    if let Some(e) = find_program(dir, p.own_launchers).or_else(|| find_program(dir, p.programs)) {
+        return Ok(e);
+    }
+    let exes = executables(dir);
+    exes.iter()
+        .find(|e| {
+            let n = e.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            p.keywords.iter().any(|k| n.contains(k))
+        })
+        .or_else(|| exes.first())
+        .cloned()
+        .ok_or_else(|| format!("{} has no program (.exe) in its folder. Install it again from its zip.", p.name))
+}
+
+/// Splits arguments the way a command line would, keeping "quoted parts" whole.
+pub fn split_args(s: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut any = false;
+    for c in s.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                any = false;
+            }
+            c => cur.push(c),
+        }
+    }
+    if any || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 fn command_for(path: &Path, args: Vec<String>, cwd: PathBuf, env: Vec<(String, String)>) -> Plan {
@@ -120,5 +275,24 @@ pub fn open(target: &str) {
     #[cfg(not(windows))]
     {
         let _ = Command::new("xdg-open").arg(target).spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_split_like_a_command_line() {
+        assert_eq!(split_args(r#"run "C:\Games\GTA VI\game.exe" --console series-x"#), vec!["run", "C:\\Games\\GTA VI\\game.exe", "--console", "series-x"]);
+        assert_eq!(split_args("  "), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_layer_is_told_from_a_launcher() {
+        assert!(is_layer(Path::new("larp.exe")));
+        assert!(is_layer(Path::new("VIctory.exe")));
+        assert!(!is_layer(Path::new("vodka-launcher.exe")));
+        assert!(!is_layer(Path::new("Gimmzy.exe")));
     }
 }

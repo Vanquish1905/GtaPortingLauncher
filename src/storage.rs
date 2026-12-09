@@ -134,6 +134,7 @@ mod tests {
     fn a_cache_moves_out_and_back() {
         let root = std::env::temp_dir().join(format!("porthub-cache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
+        let _guard = crate::config::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe { std::env::set_var("LOCALAPPDATA", root.join("local")) };
         let p = crate::catalog::find("darner").unwrap();
         let native = native_cache(p, None).unwrap();

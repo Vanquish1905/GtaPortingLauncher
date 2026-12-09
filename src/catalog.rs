@@ -19,6 +19,10 @@ pub enum Launch {
     OwnLauncher,
     /// `OceanDrive.exe --game "<game folder>" --play`
     OceanDrive,
+    /// A port added by hand: what to start is found in the package (a known
+    /// layer program, its start scripts, else its own launcher), or chosen
+    /// by the player.
+    Auto,
     /// Not runnable on Windows at all (shown, never installed).
     LinuxOnly,
 }
@@ -64,6 +68,9 @@ pub enum Host {
     GitHub,
     /// A self-hosted Gitea/Forgejo server (the same release API as GitHub's).
     Gitea(&'static str),
+    /// No release API: the player downloads the zip from this page (a chat
+    /// server, say) and PortHub takes it from their Downloads folder.
+    Manual(&'static str),
 }
 
 /// Where a project keeps something (its saves' data folder, its cache).
@@ -78,6 +85,10 @@ pub enum Place {
 pub struct Project {
     pub id: &'static str,
     pub host: Host,
+    /// Words its downloaded zip's name holds (for spotting it in Downloads).
+    pub keywords: &'static [&'static str],
+    /// Added by the player (removable).
+    pub custom: bool,
     /// The folder holding `<title id>\saves` and `storage`.
     pub data: Place,
     /// The compiled shader and pipeline cache.
@@ -111,18 +122,24 @@ impl Project {
         match self.host {
             Host::GitHub => format!("https://github.com/{}/{}", self.owner, self.repo),
             Host::Gitea(h) => format!("https://{h}/{}/{}", self.owner, self.repo),
+            Host::Manual(page) => page.to_string(),
         }
+    }
+    pub fn is_manual(&self) -> bool {
+        matches!(self.host, Host::Manual(_))
     }
     pub fn api_releases(&self) -> String {
         match self.host {
             Host::GitHub => format!("https://api.github.com/repos/{}/{}/releases?per_page=20", self.owner, self.repo),
             Host::Gitea(h) => format!("https://{h}/api/v1/repos/{}/{}/releases?limit=20", self.owner, self.repo),
+            Host::Manual(_) => String::new(),
         }
     }
     pub fn host_name(&self) -> &'static str {
         match self.host {
             Host::GitHub => "github.com",
             Host::Gitea(h) => h,
+            Host::Manual(page) => page.split('/').nth(2).unwrap_or("its download page"),
         }
     }
     pub fn releases_url(&self) -> String {
@@ -158,6 +175,8 @@ pub static PROJECTS: &[Project] = &[
     Project {
         id: "darner",
         host: Host::GitHub,
+        keywords: &[],
+        custom: false,
         data: Place::Local("darner\\data"),
         cache: Place::Local("darner\\cache"),
         rank_nvidia: 50,
@@ -189,6 +208,8 @@ pub static PROJECTS: &[Project] = &[
     Project {
         id: "larpcity",
         host: Host::GitHub,
+        keywords: &[],
+        custom: false,
         data: Place::Package("data"),
         cache: Place::Package("cache"),
         rank_nvidia: 100,
@@ -224,6 +245,8 @@ pub static PROJECTS: &[Project] = &[
     Project {
         id: "larp-amd",
         host: Host::GitHub,
+        keywords: &[],
+        custom: false,
         data: Place::Package("data"),
         cache: Place::Package("cache"),
         rank_nvidia: 60,
@@ -257,6 +280,8 @@ pub static PROJECTS: &[Project] = &[
     Project {
         id: "dilih",
         host: Host::GitHub,
+        keywords: &[],
+        custom: false,
         data: Place::Package("data"),
         cache: Place::Package("cache"),
         rank_nvidia: 85,
@@ -289,6 +314,8 @@ pub static PROJECTS: &[Project] = &[
     Project {
         id: "foxhound",
         host: Host::GitHub,
+        keywords: &[],
+        custom: false,
         data: Place::Local("victory\\data"),
         cache: Place::Local("victory\\cache"),
         rank_nvidia: 55,
@@ -322,6 +349,8 @@ pub static PROJECTS: &[Project] = &[
     Project {
         id: "revictory",
         host: Host::GitHub,
+        keywords: &[],
+        custom: false,
         data: Place::Local("revictory\\data"),
         cache: Place::Local("revictory\\cache"),
         rank_nvidia: 40,
@@ -354,6 +383,8 @@ pub static PROJECTS: &[Project] = &[
     Project {
         id: "bandaid",
         host: Host::GitHub,
+        keywords: &[],
+        custom: false,
         data: Place::Package("data"),
         cache: Place::Package("cache"),
         rank_nvidia: 45,
@@ -384,6 +415,8 @@ pub static PROJECTS: &[Project] = &[
     Project {
         id: "vodka",
         host: Host::GitHub,
+        keywords: &[],
+        custom: false,
         data: Place::Local("larp\\data"),
         cache: Place::Local("larp\\cache"),
         rank_nvidia: 80,
@@ -417,6 +450,8 @@ pub static PROJECTS: &[Project] = &[
     Project {
         id: "oceandrive",
         host: Host::Gitea("oceanport.site"),
+        keywords: &[],
+        custom: false,
         data: Place::Local("victory\\data"),
         cache: Place::Local("victory\\cache"),
         rank_nvidia: 75,
@@ -449,8 +484,44 @@ pub static PROJECTS: &[Project] = &[
         supports_series_s: false,
     },
     Project {
+        id: "gimmzy",
+        host: Host::Manual("https://fluxer.com/channels/1579033846467272705/1579054254868402179"),
+        keywords: &["gimmzy", "gimzy", "gimmy"],
+        custom: false,
+        data: Place::Package("data"),
+        cache: Place::Package("cache"),
+        rank_nvidia: 50,
+        rank_amd: 50,
+        name: "Gimmzy port",
+        owner: "Gimmzy",
+        repo: "",
+        tagline: "Shared on Fluxer only. Download it there, PortHub sets it up.",
+        about: "This port is only shared on its Fluxer server, so PortHub cannot download it by itself. \
+                Press \"Get it from Fluxer\": the channel opens in your browser, you download the zip \
+                there, and PortHub notices it in your Downloads folder and sets it up (or choose the \
+                zip by hand). Files from a chat server are not checked against a published hash, so \
+                only take them from the port's own channel.",
+        launch: Launch::Auto,
+        asset_rules: &[],
+        programs: &["larp.exe", "victory.exe", "darner.exe"],
+        own_launchers: &[],
+        requirements: &[
+            req(Need::Windows10Build(19041)),
+            req(Need::Avx2),
+            req(Need::MeshShaders),
+            req(Need::VramGb(8)),
+            req(Need::RamGb(16)),
+            rec(Need::RamGb(32)),
+            rec(Need::DiskGb(15)),
+        ],
+        best_for: &[GpuVendor::Nvidia, GpuVendor::Amd],
+        supports_series_s: true,
+    },
+    Project {
         id: "xmem",
         host: Host::GitHub,
+        keywords: &[],
+        custom: false,
         data: Place::Local("victory\\data"),
         cache: Place::Local("victory\\cache"),
         rank_nvidia: 0,
@@ -472,15 +543,81 @@ pub static PROJECTS: &[Project] = &[
     },
 ];
 
+/// Ports the player added, made into projects (kept for the program's life).
+static CUSTOM: std::sync::RwLock<Vec<&'static Project>> = std::sync::RwLock::new(Vec::new());
+
+fn leak(s: &str) -> &'static str {
+    Box::leak(s.to_string().into_boxed_str())
+}
+
+/// Registers the player's own ports (again after one is added or removed).
+pub fn set_custom(ports: &[crate::config::CustomPort]) {
+    let list = ports
+        .iter()
+        .map(|c| {
+            let keywords: Vec<&'static str> = c.keywords.iter().map(|k| leak(&k.to_ascii_lowercase())).collect();
+            &*Box::leak(Box::new(Project {
+                id: leak(&c.id),
+                host: Host::Manual(leak(&c.page)),
+                keywords: Box::leak(keywords.into_boxed_slice()),
+                custom: true,
+                data: Place::Package("data"),
+                cache: Place::Package("cache"),
+                rank_nvidia: 45,
+                rank_amd: 45,
+                name: leak(&c.name),
+                owner: "you",
+                repo: "",
+                tagline: if c.page.is_empty() { "Added by you, from a zip." } else { "Added by you. Download its zip, PortHub sets it up." },
+                about: "A port you added. PortHub unpacks its zip, finds what to start (a known layer program, its start \
+                        scripts, else its own launcher) and starts it with your game folder. Under \"Launch options\" \
+                        you can choose the program and its arguments yourself.",
+                launch: Launch::Auto,
+                asset_rules: &[],
+                programs: &["larp.exe", "victory.exe", "darner.exe"],
+                own_launchers: &[],
+                requirements: CUSTOM_REQS,
+                best_for: &[],
+                supports_series_s: true,
+            }))
+        })
+        .collect();
+    if let Ok(mut g) = CUSTOM.write() {
+        *g = list;
+    }
+}
+
+/// What a port added by hand is checked against: what every layer needs.
+static CUSTOM_REQS: &[Requirement] =
+    &[req(Need::Windows10Build(19041)), req(Need::Avx2), req(Need::MeshShaders), req(Need::RamGb(16))];
+
+/// Every project: the built-in ones, then the player's.
+pub fn all() -> Vec<&'static Project> {
+    let mut v: Vec<&'static Project> = PROJECTS.iter().collect();
+    if let Ok(g) = CUSTOM.read() {
+        v.extend(g.iter().copied());
+    }
+    v
+}
+
 pub fn find(id: &str) -> Option<&'static Project> {
-    PROJECTS.iter().find(|p| p.id == id)
+    all().into_iter().find(|p| p.id == id)
+}
+
+/// Words that mark a file as not for Windows, or not a package.
+const NOT_WINDOWS: &[&str] = &["linux", "proton", "macos", "darwin", "flatpak", "appimage", "source", "symbols", ".pdb", "-debug", "arm64"];
+
+/// The archive kinds PortHub can unpack (or a lone program).
+pub fn is_package(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.ends_with(".zip") || n.ends_with(".7z") || n.ends_with(".exe")
 }
 
 /// Scores a release file's name against a project's rules; `None` means it
 /// must not be taken.
 pub fn score_asset(name: &str, rules: &[String]) -> Option<i32> {
     let n = name.to_ascii_lowercase();
-    if !(n.ends_with(".zip") || n.ends_with(".exe")) {
+    if !is_package(&n) || NOT_WINDOWS.iter().any(|w| n.contains(w)) {
         return None;
     }
     let mut score = 0;
@@ -495,10 +632,21 @@ pub fn score_asset(name: &str, rules: &[String]) -> Option<i32> {
         }
     }
     // A complete package beats a lone program, all else equal.
-    if n.ends_with(".zip") {
+    if n.ends_with(".zip") || n.ends_with(".7z") {
         score += 1;
     }
+    for w in ["windows", "win64", "x64", "full"] {
+        if n.contains(w) {
+            score += 2;
+        }
+    }
     Some(score)
+}
+
+/// The looser second look, when no file passes a project's own rules: any
+/// Windows package, best guesses first.
+pub fn score_lenient(name: &str) -> Option<i32> {
+    score_asset(name, &[]).map(|s| s - 100)
 }
 
 #[cfg(test)]
@@ -533,6 +681,13 @@ mod tests {
         assert!(score_asset("darner.exe", &r).is_some());
         assert!(score_asset("darner.pdb", &r).is_none());
         assert!(score_asset("SHA256SUMS.txt", &r).is_none());
+    }
+
+    #[test]
+    fn a_windows_file_is_found_when_the_rules_miss() {
+        assert!(score_lenient("Foxhound-0.9.1-win64.7z").is_some());
+        assert!(score_lenient("foxhound-linux-x64.tar.gz").is_none());
+        assert!(score_lenient("foxhound-linux-x64.zip").is_none());
     }
 
     #[test]

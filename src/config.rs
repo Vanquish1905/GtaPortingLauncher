@@ -20,6 +20,35 @@ pub struct Installed {
     pub installed_at: u64,
 }
 
+/// A port the player added by hand.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CustomPort {
+    pub id: String,
+    pub name: String,
+    /// Where its zip is downloaded (may be empty).
+    pub page: String,
+    /// Words its zip's name holds.
+    pub keywords: Vec<String>,
+}
+
+/// What a project has been played for.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Stats {
+    pub launches: u32,
+    pub seconds: u64,
+    pub last: u64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum AfterPlay {
+    #[default]
+    Minimize,
+    Close,
+    Stay,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum Console {
     #[default]
@@ -51,6 +80,32 @@ pub struct Config {
     pub saves_root: Option<PathBuf>,
     /// One save for every project: copied in before a start, back after it.
     pub shared_saves: bool,
+    pub custom_ports: Vec<CustomPort>,
+    /// Where downloaded port zips are looked for. Unset: Windows' Downloads folder.
+    pub downloads_dir: Option<PathBuf>,
+    /// Notice a port's zip arriving in Downloads after "Get it" was pressed.
+    pub watch_downloads: bool,
+    /// Delete the zip from Downloads once it is set up.
+    pub delete_zip_after: bool,
+    pub check_self_on_start: bool,
+    /// Look for port updates again while open, every this many hours (0: only at start).
+    pub check_every_hours: u32,
+    /// Take test builds unless a project says otherwise.
+    pub prereleases_default: bool,
+    pub default_console: Console,
+    pub after_play: AfterPlay,
+    /// Bring PortHub back when the game closes.
+    pub restore_after_exit: bool,
+    pub backups_keep: usize,
+    /// Size of everything in the window (1.0 = 100 %).
+    pub ui_scale: f32,
+    /// Painted sunset scenes behind the project pages.
+    pub scenery: bool,
+    pub stats: BTreeMap<String, Stats>,
+    /// Per project: the program to start, relative to its install folder.
+    pub program: BTreeMap<String, String>,
+    /// Per project: its arguments (`{game_exe}`, `{game_dir}`, `{console}`).
+    pub args: BTreeMap<String, String>,
 }
 
 impl Default for Config {
@@ -69,6 +124,22 @@ impl Default for Config {
             cache_root: None,
             saves_root: None,
             shared_saves: true,
+            custom_ports: vec![],
+            downloads_dir: None,
+            watch_downloads: true,
+            delete_zip_after: false,
+            check_self_on_start: true,
+            check_every_hours: 6,
+            prereleases_default: false,
+            default_console: Console::Auto,
+            after_play: AfterPlay::Minimize,
+            restore_after_exit: true,
+            backups_keep: 40,
+            ui_scale: 1.0,
+            scenery: true,
+            stats: BTreeMap::new(),
+            program: BTreeMap::new(),
+            args: BTreeMap::new(),
         }
     }
 }
@@ -127,7 +198,12 @@ impl Config {
     pub fn load() -> Self {
         let c: Self = std::fs::read_to_string(file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         set_ports_root(c.ports_root.clone());
+        crate::catalog::set_custom(&c.custom_ports);
         c
+    }
+
+    pub fn downloads(&self) -> PathBuf {
+        self.downloads_dir.clone().unwrap_or_else(default_downloads)
     }
 
     pub fn saves_dir(&self) -> PathBuf {
@@ -161,3 +237,26 @@ impl ReleaseCache {
         }
     }
 }
+
+/// Windows' Downloads folder (wherever the player moved it).
+pub fn default_downloads() -> PathBuf {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+        if let Ok(p) = unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) } {
+            let s = unsafe { p.to_string() }.unwrap_or_default();
+            unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _)) };
+            if !s.is_empty() {
+                return PathBuf::from(s);
+            }
+        }
+    }
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| PathBuf::from(h).join("Downloads"))
+        .unwrap_or_else(|| PathBuf::from("Downloads"))
+}
+
+/// Tests that point `LOCALAPPDATA` somewhere take turns.
+#[cfg(test)]
+pub static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
