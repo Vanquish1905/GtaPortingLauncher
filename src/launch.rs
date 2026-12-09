@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
-use crate::catalog::{Launch, Project};
+use crate::catalog::{Launch, Place, Project};
+use crate::config;
 use crate::install::{find_program, package_root};
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -65,13 +66,20 @@ pub fn plan(
     if own_launcher || p.launch == Launch::OwnLauncher {
         let l = find_program(installed_dir, p.own_launchers)
             .ok_or_else(|| format!("{} has no launcher of its own in this release.", p.name))?;
+        if let Some(seed) = p.seed {
+            let value = if seed.exe { game.clone() } else { game_dir.display().to_string() };
+            let _ = write_setting(&l.parent().unwrap_or(&root).join(seed.file), seed.key, &value);
+        }
         return Ok(command_for(&l, vec![], l.parent().unwrap_or(&root).to_path_buf(), vec![("GAME_DIR".into(), game_dir.display().to_string())]));
     }
 
     match p.launch {
-        Launch::Darner => {
-            let exe = find_program(installed_dir, p.programs).ok_or("darner.exe is missing from the install. Use Repair.")?;
-            Ok(darner(exe, game, series_s))
+        Launch::PlayCli => {
+            let exe = find_program(installed_dir, p.programs)
+                .ok_or_else(|| format!("{} is missing from the install. Use Repair.", p.programs.join(" / ")))?;
+            let mut plan = darner(exe, game, series_s);
+            plan.env = folders(p, &root, &game_dir);
+            Ok(plan)
         }
         Launch::LayerCli => {
             if let Some(plan) = scripts(&root, series_s, skip_intro) {
@@ -79,7 +87,12 @@ pub fn plan(
             }
             let exe = find_program(installed_dir, p.programs)
                 .ok_or_else(|| format!("{} is missing from the install. Use Repair.", p.programs.join(" / ")))?;
-            Ok(layer(exe, root, game, series_s, skip_intro))
+            let env = folders(p, &root, &game_dir);
+            let mut plan = layer(exe, root, game, series_s, skip_intro);
+            if !env.is_empty() {
+                plan.env = env;
+            }
+            Ok(plan)
         }
         Launch::OceanDrive => {
             let exe = find_program(installed_dir, p.programs).ok_or("OceanDrive.exe is missing from the install. Use Repair.")?;
@@ -107,6 +120,42 @@ pub fn plan(
         Launch::OwnLauncher => unreachable!(),
         Launch::LinuxOnly => Err(format!("{} runs on Linux only.", p.name)),
     }
+}
+
+/// `<PREFIX>_DATA_DIR`, `_CACHE_DIR` and `_GAME_DIR` for a project that says
+/// which switches its program reads, so its saves land where PortHub looks.
+fn folders(p: &Project, root: &Path, game_dir: &Path) -> Vec<(String, String)> {
+    let Some(prefix) = p.env else { return vec![] };
+    let place = |pl: Place| match pl {
+        Place::Local(rel) => config::local_join(rel),
+        Place::Package(rel) => config::join_rel(root, rel),
+    };
+    vec![
+        (format!("{prefix}_DATA_DIR"), place(p.data).display().to_string()),
+        (format!("{prefix}_CACHE_DIR"), place(p.cache).display().to_string()),
+        (format!("{prefix}_GAME_DIR"), game_dir.display().to_string()),
+    ]
+}
+
+/// Sets `key=value` in a launcher's `key=value` settings file, keeping its other lines.
+pub fn write_setting(file: &Path, key: &str, value: &str) -> std::io::Result<()> {
+    let old = std::fs::read_to_string(file).unwrap_or_default();
+    let mut found = false;
+    let mut lines: Vec<String> = old
+        .lines()
+        .map(|l| {
+            if l.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key)) {
+                found = true;
+                format!("{key}={value}")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    if !found {
+        lines.push(format!("{key}={value}"));
+    }
+    std::fs::write(file, lines.join("\r\n") + "\r\n")
 }
 
 fn darner(exe: PathBuf, game: String, series_s: bool) -> Plan {
@@ -163,7 +212,7 @@ fn is_layer(exe: &Path) -> bool {
     let n = exe.file_stem().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     !n.contains("launcher")
         && !n.contains("setup")
-        && ["larp", "victory", "revictory", "vodka", "bandaid", "xmem", "foxhound"].iter().any(|k| n.starts_with(k))
+        && ["larp", "victory", "revictory", "vodka", "bandaid", "xmem", "foxhound", "miranda", "leila", "leonida", "luna", "minixs"].iter().any(|k| n.starts_with(k))
 }
 
 /// Every program in an install (up to four folders deep), launchers first.
@@ -286,6 +335,19 @@ mod tests {
     fn arguments_split_like_a_command_line() {
         assert_eq!(split_args(r#"run "C:\Games\GTA VI\game.exe" --console series-x"#), vec!["run", "C:\\Games\\GTA VI\\game.exe", "--console", "series-x"]);
         assert_eq!(split_args("  "), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_launcher_setting_is_filled_in_and_the_rest_kept() {
+        let f = std::env::temp_dir().join(format!("porthub-seed-{}.ini", std::process::id()));
+        std::fs::write(&f, "# Shadder\r\nGameExe=\r\nDataDir=C:\\x\r\n").unwrap();
+        write_setting(&f, "GameExe", r"D:\GTA VI\game_scarlett_master.exe").unwrap();
+        let t = std::fs::read_to_string(&f).unwrap();
+        assert!(t.contains(r"GameExe=D:\GTA VI\game_scarlett_master.exe") && t.contains(r"DataDir=C:\x") && t.starts_with("# Shadder"));
+        std::fs::remove_file(&f).unwrap();
+        write_setting(&f, "GameDir", "D:\\GTA").unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap().trim(), "GameDir=D:\\GTA");
+        let _ = std::fs::remove_file(&f);
     }
 
     #[test]

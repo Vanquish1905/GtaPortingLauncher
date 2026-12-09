@@ -30,8 +30,8 @@ fn set(p: &Shared, stage: &str, done: u64, total: u64) {
 }
 
 /// Folders and files that belong to the player, not to the release.
-const KEEP_DIRS: &[&str] = &["data", "cache", "saves", "storage", "mods", "dlss", "fsr", "fidelityfx", "streamline"];
-const KEEP_FILES: &[&str] = &["controls.ini", "settings.ini", "options.ini", "launcher.ini", "profile.toml", "bcpack-tables.bin"];
+const KEEP_DIRS: &[&str] = &["data", "cache", "saves", "storage", "mods", "dlss", "fsr", "fidelityfx", "streamline", "D3D12", "sdk", "vesper", "logs"];
+const KEEP_FILES: &[&str] = &["controls.ini", "settings.ini", "options.ini", "launcher.ini", "profile.toml", "bcpack-tables.bin", "shadder-config.ini", "jaxe.ini", "launcher.json", "bindings.ini"];
 
 fn safe_name(tag: &str) -> String {
     tag.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect()
@@ -89,6 +89,36 @@ pub fn install(p: &Project, pick: &Pick, previous: Option<&Installed>, progress:
     let tag = pick.tag.clone();
     let verified = expected.is_some();
     install_file(p, &part, &tag, &pick.asset.name, sha, verified, previous, progress)
+}
+
+/// A project's one-time step after unpacking (MiniXS fetches the Direct3D 12
+/// runtime it needs). Best effort: the port may still start without it.
+fn prepare(p: &Project, dir: &Path, progress: &Shared) {
+    let Some((marker, args)) = p.prepare else { return };
+    let Some(exe) = find_program(dir, p.programs) else { return };
+    let Some(bin) = exe.parent() else { return };
+    if config::join_rel(bin, marker).exists() || !cfg!(windows) {
+        return;
+    }
+    set(progress, "Getting what it needs to run", 0, 1);
+    let mut c = std::process::Command::new(&exe);
+    c.args(args.iter()).current_dir(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    if let Ok(mut child) = c.spawn() {
+        // A few minutes at most: a stuck download must not hold the install.
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(300) {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        let _ = child.kill();
+    }
 }
 
 /// Hashes a file the player already has (a zip they downloaded by hand).
@@ -240,6 +270,7 @@ pub fn install_file(
     }
     let _ = fs::remove_dir_all(&dest);
     fs::rename(&staging, &dest).map_err(|e| format!("Could not finish the install: {e}"))?;
+    prepare(p, &dest, progress);
     // 4. Carry over what the player made with the version before.
     if let Some(prev) = previous
         && prev.dir != dest
@@ -252,7 +283,7 @@ pub fn install_file(
             for (o, n) in [(old_root.join(d), new_root.join(d)), (old_root.join("bin").join(d), new_root.join("bin").join(d))] {
                 // The release's own dlss/fsr folders win over old ones.
                 // A junction (a cache moved elsewhere) moves as the link itself.
-                if (o.is_dir() || is_link(&o)) && !(matches!(*d, "dlss" | "fsr") && n.is_dir()) {
+                if (o.is_dir() || is_link(&o)) && !(matches!(*d, "dlss" | "fsr" | "D3D12" | "sdk") && n.is_dir()) {
                     merge_move(&o, &n);
                 }
             }
@@ -261,7 +292,7 @@ pub fn install_file(
             let o = old_root.join(f);
             // A release's own options file may have new keys: keep the old one only
             // where the release has none.
-            if o.is_file() && (!new_root.join(f).exists() || matches!(*f, "controls.ini" | "settings.ini" | "launcher.ini")) {
+            if o.is_file() && (!new_root.join(f).exists() || matches!(*f, "controls.ini" | "settings.ini" | "launcher.ini" | "shadder-config.ini" | "jaxe.ini" | "launcher.json")) {
                 let _ = fs::copy(&o, new_root.join(f));
             }
         }

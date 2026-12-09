@@ -16,7 +16,7 @@ use crate::install::{self, is_link, merge_move};
 pub fn native_cache(p: &Project, inst: Option<&Installed>) -> Option<PathBuf> {
     match p.cache {
         Place::Local(rel) => Some(config::local_join(rel)),
-        Place::Package(rel) => inst.map(|i| install::package_root(&i.dir, p).unwrap_or_else(|| i.dir.clone()).join(rel)),
+        Place::Package(rel) => inst.map(|i| install::package_root(&i.dir, p).unwrap_or_else(|| i.dir.clone())).map(|r| config::join_rel(&r, rel)),
     }
 }
 

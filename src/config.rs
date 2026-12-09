@@ -174,7 +174,12 @@ pub fn default_saves_dir() -> PathBuf {
 
 /// `%LOCALAPPDATA%\\<rel>`, with `rel` written Windows-style (`darner\\data`).
 pub fn local_join(rel: &str) -> PathBuf {
-    rel.split(['\\', '/']).fold(local(), |p, part| p.join(part))
+    join_rel(&local(), rel)
+}
+
+/// `base\\<rel>`, with `rel` written either way (`vesper\\data`).
+pub fn join_rel(base: &Path, rel: &str) -> PathBuf {
+    rel.split(['\\', '/']).filter(|p| !p.is_empty()).fold(base.to_path_buf(), |p, part| p.join(part))
 }
 
 /// `%LOCALAPPDATA%` (or the stand-in `home()` uses off Windows).

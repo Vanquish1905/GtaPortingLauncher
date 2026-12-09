@@ -57,6 +57,21 @@ archives). It never downloads game files and does not help to get them.
 | bandaid | [dasidk/bandaid](https://github.com/dasidk/bandaid) | source only for now; installable as soon as it publishes a Windows build |
 | VODKA | [skuza-oss/vodka](https://github.com/skuza-oss/vodka) | NVIDIA (DLSS frame generation on RTX 20-50) or AMD; opens its own launcher |
 | Ocean Drive | [SpaYco/OceanDrive on oceanport.site](https://oceanport.site/SpaYco/OceanDrive) | NVIDIA RTX; its own server, each download checked against its `stable.json` SHA-256 |
+| JAXE | [MrEikka/jaxe on git.gtahub.st](https://git.gtahub.st/MrEikka/jaxe) | AMD Radeon RX 6000+ (also NVIDIA); opens its own launcher with your game folder filled in |
+| SHADDER | [shadder6/SHADDER](https://github.com/shadder6/SHADDER) | 6 GB+ cards and laptops, NVIDIA or AMD; opens Shadder.exe with your game filled in |
+| MiniXS | [Androtim/MiniXS](https://github.com/Androtim/MiniXS) | 8-16 GB cards, NVIDIA or AMD; PortHub fetches its Direct3D 12 runtime |
+| VIctory Bogdy | [ByBogdy/victory-bogdy](https://github.com/ByBogdy/victory-bogdy) | AMD |
+| Luna | [ScikuVRC/project-luna](https://github.com/ScikuVRC/project-luna) | NVIDIA |
+| victory-lowmem | [lmaoroflexe/victory-lowmem](https://github.com/lmaoroflexe/victory-lowmem) | less RAM / video memory |
+| VIcious Cycle | [BvtterFvcker/VIcious-Cycle](https://github.com/BvtterFvcker/VIcious-Cycle) | NVIDIA |
+| VIvidia | [RedLightDOWN/VIvidia](https://github.com/RedLightDOWN/VIvidia) | NVIDIA |
+| Vesper | [monte-alt/vesper](https://github.com/monte-alt/vesper) | high-end AMD; opens VesperLauncher.exe |
+| Miranda | [OBERON-gg/miranda](https://github.com/OBERON-gg/miranda) | NVIDIA |
+| Project Echidna | [fauxn9/Project-Echidna](https://github.com/fauxn9/Project-Echidna) | NVIDIA |
+| mandy | [leonida/mandy on git.leonida.now](https://git.leonida.now/leonida/mandy) | NVIDIA |
+| VIctory-MA | [MahanYTT/VIctory-MA](https://github.com/MahanYTT/VIctory-MA) | NVIDIA |
+| Leila | [tshadofr/Leila](https://github.com/tshadofr/Leila) | NVIDIA |
+| VIctory RTX 3050 4 GB | [ImTaneax/VIctory-RTX3050-4gb](https://github.com/ImTaneax/VIctory-RTX3050-4gb) | 4 GB NVIDIA cards and laptops |
 | Gimmzy port | its [Fluxer channel](https://fluxer.com/channels/1579033846467272705/1579054254868402179) | shared as a zip only: PortHub picks it up from your Downloads |
 | VIctory xmem | [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) | Linux + AMD only; shown with its install command |
 
