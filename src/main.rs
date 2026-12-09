@@ -32,6 +32,10 @@ use sys::{SystemInfo, Verdict};
 use theme::*;
 
 const CACHE_SECS: u64 = 30 * 60;
+/// The short legal notice shown at the first start and in Settings (DISCLAIMER.md has it in full).
+const LEGAL: &str = "PortHub is an unofficial fan-made tool, not affiliated with or endorsed by Take-Two Interactive, \
+Rockstar Games, Microsoft or the ports' authors. Grand Theft Auto and GTA VI are trademarks of their owners. PortHub circumvents \
+no protection. The ports are third-party programs, used at your own risk; PortHub comes with no warranty.";
 /// From this width, cards go side by side.
 const WIDE: f32 = 960.0;
 
@@ -2258,9 +2262,11 @@ impl App {
                              files, dumped by you from your own Xbox Series console. PortHub never downloads game files and \
                              does not help to get them.",
                         );
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(LEGAL).color(DIM).size(12.0));
                     });
                     ui.add_space(10.0);
-                    ui.checkbox(&mut self.setup_ack, "I own this game and dumped it from my own console myself.");
+                    ui.checkbox(&mut self.setup_ack, "I own this game, dumped it from my own console myself, and accept the notice above.");
                     ui.add_space(14.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.add_enabled(self.setup_ack, egui::Button::new(RichText::new("Continue").strong())).clicked() {
@@ -2551,9 +2557,14 @@ impl App {
                 .size(12.5),
             );
             ui.add_space(6.0);
+            ui.label(RichText::new(LEGAL).color(DIM).size(12.0));
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.button("Open PortHub's folder").clicked() {
                     actions.push(Action::Open(config::home().display().to_string()));
+                }
+                if ui.button("Legal notice").clicked() {
+                    actions.push(Action::Open(format!("https://github.com/{}/blob/main/DISCLAIMER.md", github::SELF_REPO)));
                 }
                 if ui.button("Source code").clicked() {
                     actions.push(Action::Open(format!("https://github.com/{}", github::SELF_REPO)));

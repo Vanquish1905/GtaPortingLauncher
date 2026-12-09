@@ -1,0 +1,72 @@
+# Legal notice and disclaimer
+
+Please read this before using PortHub. By downloading or using PortHub you accept it.
+
+## What PortHub is
+
+PortHub is an unofficial, free and open-source **launcher and installer**. It downloads
+third-party compatibility projects ("ports") from the places their own authors publish them,
+checks the downloads, unpacks them, keeps them up to date and starts them with a game folder
+**you** choose.
+
+## What PortHub is not, and does not contain
+
+- PortHub contains **no game code, game data, game assets, keys, decryption tools or other
+  copyrighted material** of any game or console. Neither does this repository or any release.
+- PortHub **never downloads game files**, does not link to them and does not help anyone obtain,
+  decrypt or share them. Requests for game files are refused, and issues asking for them are
+  closed.
+- PortHub refuses to install any package that contains the game's program or archives
+  (`game_scarlett_master.exe`, `.rpf` files).
+- PortHub does **not** bypass, disable or circumvent any copy protection, encryption, licence
+  check, digital rights management or other technical protection measure. It only starts
+  programs with a folder the user already has.
+- PortHub does not host, mirror or redistribute any port. Every port is downloaded directly
+  from its author's own release page (or, for ports shared only as a file, downloaded by the
+  user themselves).
+
+## Your own lawful copy only
+
+PortHub is meant to be used only with a copy of the game that **you own and dumped yourself
+from your own console**, where the law where you live allows that. You alone are responsible
+for making sure your copy and your use of it are lawful in your country, and that you follow
+the licence agreements and terms of service that apply to you. If you do not own the game,
+do not use PortHub.
+
+## Third-party ports
+
+The ports PortHub lists are made and published by independent third parties. PortHub:
+
+- is **not affiliated with, endorsed by or responsible for** any of them;
+- does not review, audit or guarantee their code, safety, legality, licence or fitness for any
+  purpose; a port runs as a program on your PC, so only install ports you trust;
+- lists them only by name and with a link to their public page; all their names, code and
+  content belong to their authors and are under their own licences.
+
+A port's author who wants their project removed from PortHub's list can open an issue in this
+repository; it will be removed.
+
+## Trademarks
+
+Grand Theft Auto, GTA, GTA VI, Rockstar Games and their logos are trademarks of Take-Two
+Interactive Software, Inc. and/or Rockstar Games, Inc. Xbox and Windows are trademarks of
+Microsoft Corporation. NVIDIA, DLSS, AMD, Radeon and FSR are trademarks of their owners. Such
+names are used here only to describe what the software works with (nominative use). PortHub is
+**not affiliated with, sponsored or endorsed by** Take-Two Interactive, Rockstar Games,
+Microsoft, NVIDIA, AMD or any other company named here. PortHub uses none of their logos or
+artwork; its icon and scenery are its own.
+
+## No warranty, no liability
+
+PortHub is provided **"as is", without warranty of any kind** (see [LICENSE](LICENSE)). Use it
+at your own risk. The authors and contributors are not liable for any damage or loss arising
+from its use, including lost saves, damage to hardware or software, account actions, or any
+legal consequence of how you use it or the third-party ports it starts. Back up your saves.
+
+## Removal requests and copyright notices
+
+If you are a rights holder and believe something in this repository or its releases infringes
+your rights, please open an issue (or use GitHub's own DMCA process) describing the material.
+It will be reviewed and removed promptly where appropriate.
+
+This notice is not legal advice.

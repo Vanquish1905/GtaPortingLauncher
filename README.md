@@ -1,5 +1,10 @@
 # PortHub
 
+> **Unofficial fan-made launcher.** Not affiliated with or endorsed by Take-Two Interactive,
+> Rockstar Games, Microsoft or any port's authors. Contains **no game files**, downloads none,
+> and does not circumvent any protection: it only works with a copy you own and dumped from
+> your own console. Read the full [legal notice and disclaimer](DISCLAIMER.md) before use.
+
 A Windows launcher for the community compatibility projects that run the Xbox Series
 version of GTA VI on a PC. It is one `.exe` with nothing to install. It:
 
@@ -75,8 +80,10 @@ archives). It never downloads game files and does not help to get them.
 | Gimmzy port | its [Fluxer channel](https://fluxer.com/channels/1579033846467272705/1579054254868402179) | shared as a zip only: PortHub picks it up from your Downloads |
 | VIctory xmem | [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) | Linux + AMD only; shown with its install command |
 
-Each project belongs to its authors and is free software (GPL). PortHub is not affiliated with
-them, Rockstar Games, Take-Two or Microsoft.
+Each project belongs to its authors and is under its own licence. PortHub only links to each
+project's own public page and downloads from there; it does not host, mirror or review them.
+PortHub is not affiliated with them, Rockstar Games, Take-Two or Microsoft. An author who wants
+their project taken off the list can open an issue.
 
 ## Getting it
 
@@ -93,3 +100,11 @@ cargo build --release --target x86_64-pc-windows-gnu      # from Linux, with min
 
 `cargo test` runs the checks of the release-file picker; `cargo test -- --ignored` also installs
 and updates a real Darner release into a temporary folder.
+
+## Licence and legal
+
+PortHub's own code is under the [MIT licence](LICENSE). The ports it installs are not part of
+PortHub and keep their own licences. Grand Theft Auto, GTA and GTA VI are trademarks of Take-Two
+Interactive / Rockstar Games; Xbox and Windows of Microsoft. They are named only to say what
+PortHub works with. See [DISCLAIMER.md](DISCLAIMER.md) for the full notice, including how to ask
+for something to be removed.
