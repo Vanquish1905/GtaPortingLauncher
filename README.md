@@ -4,12 +4,23 @@ A Windows launcher for the community compatibility projects that run the Xbox Se
 version of GTA VI on a PC. It is one `.exe` with nothing to install. It:
 
 - **sets each project up**: downloads it from the project's own GitHub Releases page, checks the
-  file against GitHub's SHA-256 and unpacks it into `%LOCALAPPDATA%\PortHub\ports`;
+  file against the SHA-256 GitHub or the project publishes and unpacks it into `%LOCALAPPDATA%\PortHub\ports`;
 - **keeps each project up to date by itself**: at every start it looks for new releases and
   installs them. Saves, settings and the shader cache come along; nothing is needed from you;
 - **checks whether your PC can run each one**: graphics card, video memory, mesh shaders,
   RAM, RAM + page file, AVX2, Windows build and free disk space, marked ✔ / ⚠ / ✖, and picks
-  the best project for your PC;
+  the best project for your PC (ranked by how well each runs on NVIDIA or AMD cards, as players
+  report: LarpCity, CNF's larp, first on NVIDIA; larp-amd first on AMD);
+- **keeps one save for every project**: all the layers use the same save format, so PortHub
+  keeps a shared save, puts it into whichever project you start and takes the progress back
+  when the game closes. Every overwrite is backed up first (the newest 40 backups are kept),
+  and the **Saves & storage** page can import, export and restore saves;
+- **lets you choose where things go**: the installed projects, the shader caches (moved with a
+  directory junction, so every project and its own launcher still finds them) and the shared
+  save, each with a **Default** button that puts it back;
+- **updates itself**: **Update PortHub** appears when a newer build is on this repository's
+  Releases page, downloads it, checks its SHA-256, and restarts. (This needs the repository to
+  be public: a private repository's releases can't be read without signing in.)
 - **starts the game** with your game folder, as Xbox Series X or Series S (picked from your
   video memory, or by you), or opens a project's own launcher.
 
@@ -31,6 +42,8 @@ archives). It never downloads game files and does not help to get them.
 | foxhound | [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) | NVIDIA RTX (opens its own launcher) |
 | ReVIctory | [ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory) | AMD RDNA 3 / 4 |
 | bandaid | [dasidk/bandaid](https://github.com/dasidk/bandaid) | source only for now; installable as soon as it publishes a Windows build |
+| VODKA | [skuza-oss/vodka](https://github.com/skuza-oss/vodka) | NVIDIA (DLSS frame generation on RTX 20-50) or AMD; opens its own launcher |
+| Ocean Drive | [SpaYco/OceanDrive on oceanport.site](https://oceanport.site/SpaYco/OceanDrive) | NVIDIA RTX; its own server, each download checked against its `stable.json` SHA-256 |
 | VIctory xmem | [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) | Linux + AMD only; shown with its install command |
 
 Each project belongs to its authors and is free software (GPL). PortHub is not affiliated with

@@ -17,6 +17,8 @@ pub enum Launch {
     /// The project's own launcher is the way to start it (it loads things,
     /// such as title profiles, that only it knows about).
     OwnLauncher,
+    /// `OceanDrive.exe --game "<game folder>" --play`
+    OceanDrive,
     /// Not runnable on Windows at all (shown, never installed).
     LinuxOnly,
 }
@@ -56,8 +58,34 @@ const fn rec(need: Need) -> Requirement {
     Requirement { need, level: Level::Recommended }
 }
 
+/// Where a project publishes its releases.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Host {
+    GitHub,
+    /// A self-hosted Gitea/Forgejo server (the same release API as GitHub's).
+    Gitea(&'static str),
+}
+
+/// Where a project keeps something (its saves' data folder, its cache).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    /// A folder inside the installed package (beside `configure.cmd` / `bin`).
+    Package(&'static str),
+    /// `%LOCALAPPDATA%\<path>`
+    Local(&'static str),
+}
+
 pub struct Project {
     pub id: &'static str,
+    pub host: Host,
+    /// The folder holding `<title id>\saves` and `storage`.
+    pub data: Place,
+    /// The compiled shader and pipeline cache.
+    pub cache: Place,
+    /// How well it runs, per card maker, from players' reports (higher is
+    /// better). Used to pick "Best for this PC".
+    pub rank_nvidia: i32,
+    pub rank_amd: i32,
     pub name: &'static str,
     pub owner: &'static str,
     pub repo: &'static str,
@@ -73,13 +101,29 @@ pub struct Project {
     pub own_launchers: &'static [&'static str],
     pub requirements: &'static [Requirement],
     /// GPU vendors the project is aimed at (for the "best pick" badge).
+    #[allow(dead_code)]
     pub best_for: &'static [GpuVendor],
     pub supports_series_s: bool,
 }
 
 impl Project {
     pub fn url(&self) -> String {
-        format!("https://github.com/{}/{}", self.owner, self.repo)
+        match self.host {
+            Host::GitHub => format!("https://github.com/{}/{}", self.owner, self.repo),
+            Host::Gitea(h) => format!("https://{h}/{}/{}", self.owner, self.repo),
+        }
+    }
+    pub fn api_releases(&self) -> String {
+        match self.host {
+            Host::GitHub => format!("https://api.github.com/repos/{}/{}/releases?per_page=20", self.owner, self.repo),
+            Host::Gitea(h) => format!("https://{h}/api/v1/repos/{}/{}/releases?limit=20", self.owner, self.repo),
+        }
+    }
+    pub fn host_name(&self) -> &'static str {
+        match self.host {
+            Host::GitHub => "github.com",
+            Host::Gitea(h) => h,
+        }
     }
     pub fn releases_url(&self) -> String {
         format!("{}/releases", self.url())
@@ -113,6 +157,11 @@ impl Project {
 pub static PROJECTS: &[Project] = &[
     Project {
         id: "darner",
+        host: Host::GitHub,
+        data: Place::Local("darner\\data"),
+        cache: Place::Local("darner\\cache"),
+        rank_nvidia: 50,
+        rank_amd: 10,
         name: "Darner",
         owner: "tyr0nsur",
         repo: "Darner",
@@ -139,6 +188,11 @@ pub static PROJECTS: &[Project] = &[
     },
     Project {
         id: "larpcity",
+        host: Host::GitHub,
+        data: Place::Package("data"),
+        cache: Place::Package("cache"),
+        rank_nvidia: 100,
+        rank_amd: 80,
         name: "LarpCity (CNF larp)",
         owner: "larpcity",
         repo: "larp",
@@ -169,6 +223,11 @@ pub static PROJECTS: &[Project] = &[
     },
     Project {
         id: "larp-amd",
+        host: Host::GitHub,
+        data: Place::Package("data"),
+        cache: Place::Package("cache"),
+        rank_nvidia: 60,
+        rank_amd: 100,
         name: "larp-amd",
         owner: "iceboerg00",
         repo: "larp-amd",
@@ -197,6 +256,11 @@ pub static PROJECTS: &[Project] = &[
     },
     Project {
         id: "dilih",
+        host: Host::GitHub,
+        data: Place::Package("data"),
+        cache: Place::Package("cache"),
+        rank_nvidia: 85,
+        rank_amd: 70,
         name: "larp-dilih (DropItLikeItsHot)",
         owner: "RicerBoy",
         repo: "DropItLikeItsHot",
@@ -224,6 +288,11 @@ pub static PROJECTS: &[Project] = &[
     },
     Project {
         id: "foxhound",
+        host: Host::GitHub,
+        data: Place::Local("victory\\data"),
+        cache: Place::Local("victory\\cache"),
+        rank_nvidia: 55,
+        rank_amd: 20,
         name: "foxhound",
         owner: "readmet3xt-lab",
         repo: "foxhound",
@@ -252,6 +321,11 @@ pub static PROJECTS: &[Project] = &[
     },
     Project {
         id: "revictory",
+        host: Host::GitHub,
+        data: Place::Local("revictory\\data"),
+        cache: Place::Local("revictory\\cache"),
+        rank_nvidia: 40,
+        rank_amd: 75,
         name: "ReVIctory",
         owner: "ReTerryDavis",
         repo: "ReVIctory",
@@ -279,6 +353,11 @@ pub static PROJECTS: &[Project] = &[
     },
     Project {
         id: "bandaid",
+        host: Host::GitHub,
+        data: Place::Package("data"),
+        cache: Place::Package("cache"),
+        rank_nvidia: 45,
+        rank_amd: 45,
         name: "bandaid",
         owner: "dasidk",
         repo: "bandaid",
@@ -303,7 +382,79 @@ pub static PROJECTS: &[Project] = &[
         supports_series_s: true,
     },
     Project {
+        id: "vodka",
+        host: Host::GitHub,
+        data: Place::Local("larp\\data"),
+        cache: Place::Local("larp\\cache"),
+        rank_nvidia: 80,
+        rank_amd: 60,
+        name: "VODKA",
+        owner: "skuza-oss",
+        repo: "vodka",
+        tagline: "larp fork chasing frame rate, with DLSS frame generation on RTX 20-50.",
+        about: "A high-performance larp fork by skuza: native mouse and keyboard, a live F10 controls \
+                editor, and DLSS frame generation on RTX 20/30/40 through the built-in MFG-Unlocker. \
+                Its own launcher (vodka-launcher.exe, needs Microsoft Edge WebView2) fetches the \
+                Direct3D 12 runtime, DLSS, FSR and Streamline it needs, checked by SHA-256, so PortHub \
+                opens that launcher for you.",
+        launch: Launch::OwnLauncher,
+        asset_rules: &["+.zip", "~vodka", "~win64", "-linux", "-source", "-symbols"],
+        programs: &["vodka.exe"],
+        own_launchers: &["vodka-launcher.exe"],
+        requirements: &[
+            req(Need::Windows10Build(19041)),
+            req(Need::Avx2),
+            req(Need::MeshShaders),
+            req(Need::VramGb(8)),
+            req(Need::RamGb(16)),
+            rec(Need::RamGb(32)),
+            rec(Need::CommitGb(48)),
+            rec(Need::DiskGb(15)),
+        ],
+        best_for: &[GpuVendor::Nvidia, GpuVendor::Amd],
+        supports_series_s: true,
+    },
+    Project {
+        id: "oceandrive",
+        host: Host::Gitea("oceanport.site"),
+        data: Place::Local("victory\\data"),
+        cache: Place::Local("victory\\cache"),
+        rank_nvidia: 75,
+        rank_amd: 30,
+        name: "Ocean Drive",
+        owner: "SpaYco",
+        repo: "OceanDrive",
+        tagline: "VIctory runtime with its own launcher. DLSS + frame gen out of the box.",
+        about: "Ocean Drive by SpaYco is a VIctory compatibility runtime with its own launcher \
+                (OceanDrive.exe). The release package includes NVIDIA Streamline and Microsoft's \
+                Direct3D 12 runtime, so nothing else has to be fetched. Defaults: 1080p, DLSS Balanced, \
+                frame generation on. It is published on its own server (oceanport.site), not on \
+                GitHub; PortHub checks each download against the SHA-256 that server lists.",
+        launch: Launch::OceanDrive,
+        asset_rules: &["+.zip", "+windows", "~oceandrive", "~x64", "-linux", "-source", "-symbols"],
+        programs: &["OceanDrive.exe"],
+        own_launchers: &["OceanDrive.exe"],
+        requirements: &[
+            req(Need::Windows10Build(19041)),
+            req(Need::Avx2),
+            req(Need::MeshShaders),
+            req(Need::RamGb(16)),
+            rec(Need::RamGb(32)),
+            rec(Need::CommitGb(48)),
+            rec(Need::NvidiaRtx),
+            rec(Need::VramGb(12)),
+            rec(Need::DiskGb(15)),
+        ],
+        best_for: &[GpuVendor::Nvidia],
+        supports_series_s: false,
+    },
+    Project {
         id: "xmem",
+        host: Host::GitHub,
+        data: Place::Local("victory\\data"),
+        cache: Place::Local("victory\\cache"),
+        rank_nvidia: 0,
+        rank_amd: 0,
         name: "VIctory xmem",
         owner: "lobomfz",
         repo: "VIctory-xmem",

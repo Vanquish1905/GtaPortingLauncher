@@ -2,7 +2,7 @@
 //! `%LOCALAPPDATA%\PortHub\porthub.json`.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +14,9 @@ pub struct Installed {
     pub dir: PathBuf,
     pub asset: String,
     pub sha256: String,
+    /// Checked against a SHA-256 the project published.
+    #[serde(default)]
+    pub verified: bool,
     pub installed_at: u64,
 }
 
@@ -40,6 +43,14 @@ pub struct Config {
     pub auto_update: bool,
     pub skip_intro: bool,
     pub minimize_on_play: bool,
+    /// Where projects are installed. Unset: `%LOCALAPPDATA%\\PortHub\\ports`.
+    pub ports_root: Option<PathBuf>,
+    /// Where shader caches go. Unset: each project's own place.
+    pub cache_root: Option<PathBuf>,
+    /// The shared save library. Unset: `%LOCALAPPDATA%\\PortHub\\saves`.
+    pub saves_root: Option<PathBuf>,
+    /// One save for every project: copied in before a start, back after it.
+    pub shared_saves: bool,
 }
 
 impl Default for Config {
@@ -54,6 +65,10 @@ impl Default for Config {
             auto_update: true,
             skip_intro: true,
             minimize_on_play: true,
+            ports_root: None,
+            cache_root: None,
+            saves_root: None,
+            shared_saves: true,
         }
     }
 }
@@ -66,8 +81,34 @@ pub fn home() -> PathBuf {
     base.join("PortHub")
 }
 
-pub fn ports_dir() -> PathBuf {
+static PORTS_ROOT: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+pub fn default_ports_dir() -> PathBuf {
     home().join("ports")
+}
+
+pub fn ports_dir() -> PathBuf {
+    PORTS_ROOT.read().ok().and_then(|g| g.clone()).unwrap_or_else(default_ports_dir)
+}
+
+pub fn set_ports_root(p: Option<PathBuf>) {
+    if let Ok(mut g) = PORTS_ROOT.write() {
+        *g = p;
+    }
+}
+
+pub fn default_saves_dir() -> PathBuf {
+    home().join("saves")
+}
+
+/// `%LOCALAPPDATA%\\<rel>`, with `rel` written Windows-style (`darner\\data`).
+pub fn local_join(rel: &str) -> PathBuf {
+    rel.split(['\\', '/']).fold(local(), |p, part| p.join(part))
+}
+
+/// `%LOCALAPPDATA%` (or the stand-in `home()` uses off Windows).
+pub fn local() -> PathBuf {
+    home().parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn file() -> PathBuf {
@@ -84,7 +125,13 @@ pub fn now() -> u64 {
 
 impl Config {
     pub fn load() -> Self {
-        std::fs::read_to_string(file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        let c: Self = std::fs::read_to_string(file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        set_ports_root(c.ports_root.clone());
+        c
+    }
+
+    pub fn saves_dir(&self) -> PathBuf {
+        self.saves_root.clone().unwrap_or_else(default_saves_dir)
     }
 
     pub fn save(&self) {

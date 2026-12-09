@@ -45,6 +45,31 @@ pub struct Pick {
     pub page: String,
     pub notes: String,
     pub asset: Asset,
+    /// The release's list of SHA-256 sums (`SHA256SUMS.txt`, `stable.json`, ...), if it has one.
+    #[serde(default)]
+    pub checksums: Option<Asset>,
+}
+
+/// Whether a release file is a list of checksums.
+fn is_checksums(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("sha256sum") || n.ends_with(".sha256") || n == "checksums.txt" || n == "stable.json"
+}
+
+/// The SHA-256 a checksum file gives for `name`: `<hex>  <name>` lines, or
+/// JSON with a `sha256` (and a `url` ending in the name, if any).
+pub fn checksum_for(text: &str, name: &str) -> Option<String> {
+    let is_hex = |h: &str| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit());
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+        let sha = v.get("sha256")?.as_str()?;
+        let url_ok = v.get("url").and_then(|u| u.as_str()).is_none_or(|u| u.ends_with(name));
+        return (is_hex(sha) && url_ok).then(|| sha.to_ascii_lowercase());
+    }
+    text.lines().find_map(|l| {
+        let mut it = l.split_whitespace();
+        let (h, f) = (it.next()?, it.next()?);
+        (is_hex(h) && f.trim_start_matches('*').eq_ignore_ascii_case(name)).then(|| h.to_ascii_lowercase())
+    })
 }
 
 pub fn agent() -> ureq::Agent {
@@ -60,7 +85,8 @@ pub fn agent() -> ureq::Agent {
 }
 
 pub fn releases(p: &Project) -> Result<Vec<Release>, String> {
-    let url = format!("https://api.github.com/repos/{}/{}/releases?per_page=20", p.owner, p.repo);
+    let url = p.api_releases();
+    let host = p.host_name();
     let mut resp = agent()
         .get(&url)
         .header("Accept", "application/vnd.github+json")
@@ -68,12 +94,12 @@ pub fn releases(p: &Project) -> Result<Vec<Release>, String> {
         .call()
         .map_err(|e| match e {
             ureq::Error::StatusCode(403) | ureq::Error::StatusCode(429) => {
-                "GitHub's hourly limit for this network is used up; try again later.".to_string()
+                format!("{host} refused for now (hourly limit); try again later.")
             }
-            ureq::Error::StatusCode(404) => "The project's GitHub page is gone or private.".to_string(),
-            e => format!("Could not reach GitHub: {e}"),
+            ureq::Error::StatusCode(404) => format!("The project's page on {host} is gone or private."),
+            e => format!("Could not reach {host}: {e}"),
         })?;
-    resp.body_mut().read_json::<Vec<Release>>().map_err(|e| format!("Unexpected answer from GitHub: {e}"))
+    resp.body_mut().read_json::<Vec<Release>>().map_err(|e| format!("Unexpected answer from {host}: {e}"))
 }
 
 /// The newest release with a file for this PC.
@@ -96,7 +122,55 @@ pub fn pick(releases: &[Release], rules: &[String], prereleases: bool) -> Option
                 published: r.published_at.clone().unwrap_or_default().chars().take(10).collect(),
                 page: r.html_url.clone(),
                 notes: r.body.clone().unwrap_or_default(),
+                checksums: r.assets.iter().find(|a| is_checksums(&a.name)).cloned(),
                 asset,
             })
         })
+}
+
+/// PortHub's own builds: the "latest" release of its repository, made by
+/// its GitHub workflow at each push. Its name ends in the build's number.
+pub const SELF_REPO: &str = "Vanquish1905/GtaPortingLauncher";
+
+/// This copy's build number (0: built by hand).
+pub fn own_build() -> u32 {
+    option_env!("PORTHUB_BUILD").and_then(|b| b.parse().ok()).unwrap_or(0)
+}
+
+pub struct SelfUpdate {
+    pub build: u32,
+    pub asset: Asset,
+}
+
+pub fn self_update() -> Result<SelfUpdate, String> {
+    let url = format!("https://api.github.com/repos/{SELF_REPO}/releases/tags/latest");
+    let mut resp = agent().get(&url).header("Accept", "application/vnd.github+json").call().map_err(|e| match e {
+        ureq::Error::StatusCode(404) => "PortHub's own releases can't be seen (is its repository public?)".to_string(),
+        e => format!("Could not reach GitHub: {e}"),
+    })?;
+    let r: Release = resp.body_mut().read_json().map_err(|e| format!("Unexpected answer from GitHub: {e}"))?;
+    let build = r
+        .name
+        .as_deref()
+        .and_then(|n| n.rsplit(' ').next())
+        .and_then(|n| n.trim_start_matches('#').parse().ok())
+        .ok_or("The latest PortHub release has no build number.")?;
+    let asset = r.assets.into_iter().find(|a| a.name.eq_ignore_ascii_case("PortHub.exe")).ok_or("The latest release has no PortHub.exe.")?;
+    Ok(SelfUpdate { build, asset })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checksum_for;
+    const H: &str = "4b740bb31e0d2095aa580d44daf8b5b0019092693f394427319f074567de6916";
+
+    #[test]
+    fn reads_sums_files_and_stable_json() {
+        let sums = format!("{H}  vodka-win64.zip\n{}  other.zip\n", "0".repeat(64));
+        assert_eq!(checksum_for(&sums, "vodka-win64.zip").as_deref(), Some(H));
+        assert_eq!(checksum_for(&sums, "missing.zip"), None);
+        let json = format!(r#"{{"version":"0.9.23","url":"https://x/OceanDrive-0.9.23-by-SpaYco-windows-x64.zip","sha256":"{H}"}}"#);
+        assert_eq!(checksum_for(&json, "OceanDrive-0.9.23-by-SpaYco-windows-x64.zip").as_deref(), Some(H));
+        assert_eq!(checksum_for(&json, "something-else.zip"), None);
+    }
 }

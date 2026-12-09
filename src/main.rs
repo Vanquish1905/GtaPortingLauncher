@@ -9,6 +9,9 @@ mod game;
 mod github;
 mod install;
 mod launch;
+mod saves;
+mod selfupdate;
+mod storage;
 mod sys;
 mod theme;
 
@@ -33,6 +36,40 @@ enum Msg {
     Sys(SystemInfo),
     Releases(String, Result<Vec<Release>, String>),
     Installed(String, Result<Installed, String>),
+    SelfCheck(Result<github::SelfUpdate, String>),
+    /// A storage task ended: its message, and what changed.
+    Done(Result<String, String>, Change),
+}
+
+/// What a storage task changed, for the settings to follow.
+enum Change {
+    None,
+    PortsRoot(Option<PathBuf>, Vec<(String, PathBuf)>),
+    CacheRoot(Option<PathBuf>),
+    SavesRoot(Option<PathBuf>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Projects,
+    Saves,
+}
+
+#[derive(Clone, Copy)]
+enum Folder {
+    Ports,
+    Cache,
+    Saves,
+}
+
+/// The saves as last looked at (re-read every few seconds on the Saves page).
+struct SaveSnapshot {
+    at: Instant,
+    library: saves::Info,
+    library_fp: Option<String>,
+    meta: saves::LibraryMeta,
+    ports: Vec<(&'static str, PathBuf, saves::Info, bool)>,
+    backups: Vec<saves::Backup>,
 }
 
 enum Rel {
@@ -56,6 +93,16 @@ enum Action {
     Settings(bool),
     Setup(bool),
     Rescan,
+    View(View),
+    UpdateSelf,
+    SharedSaves(bool),
+    SaveToLibrary(String),
+    LibraryToPort(String),
+    ImportSave,
+    ExportSave,
+    Restore(PathBuf),
+    ChangeFolder(Folder),
+    DefaultFolder(Folder),
 }
 
 struct App {
@@ -78,6 +125,11 @@ struct App {
     show_settings: bool,
     confirm_uninstall: Option<String>,
     confirm_unsupported: Option<String>,
+    view: View,
+    self_update: Option<Result<github::SelfUpdate, String>>,
+    self_job: Option<install::Shared>,
+    busy: Option<String>,
+    snapshot: Option<SaveSnapshot>,
 }
 
 fn main() -> eframe::Result {
@@ -136,7 +188,13 @@ impl App {
             show_settings: false,
             confirm_uninstall: None,
             confirm_unsupported: None,
+            view: View::Projects,
+            self_update: None,
+            self_job: None,
+            busy: None,
+            snapshot: None,
         };
+        selfupdate::clean_up();
         if app.cfg.selected.is_empty() || catalog::find(&app.cfg.selected).is_none() {
             app.cfg.selected = PROJECTS[0].id.into();
         }
@@ -147,7 +205,68 @@ impl App {
         app.cfg.installed.retain(|_, i| i.dir.is_dir());
         app.rescan();
         app.refresh(false);
+        app.check_self();
         app
+    }
+
+    fn check_self(&mut self) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::SelfCheck(github::self_update()));
+            ctx.request_repaint();
+        });
+    }
+
+    /// A newer PortHub than this one, if there is one.
+    fn newer_self(&self) -> Option<&github::SelfUpdate> {
+        match &self.self_update {
+            Some(Ok(u)) if u.build > github::own_build() => Some(u),
+            _ => None,
+        }
+    }
+
+    /// Runs a slow file task (moving folders) away from the window.
+    fn task(&mut self, label: &str, f: impl FnOnce() -> (Result<String, String>, Change) + Send + 'static) {
+        if self.busy.is_some() {
+            self.say("Wait for the current task to finish.", YELLOW);
+            return;
+        }
+        self.busy = Some(label.into());
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let (r, c) = f();
+            let _ = tx.send(Msg::Done(r, c));
+            ctx.request_repaint();
+        });
+    }
+
+    fn snapshot(&mut self, force: bool) {
+        if !force && self.snapshot.as_ref().is_some_and(|s| s.at.elapsed() < Duration::from_secs(5)) {
+            return;
+        }
+        let lib = saves::library(&self.cfg);
+        let library_fp = saves::fingerprint(&lib);
+        let mut ports = vec![];
+        let mut seen = HashSet::new();
+        for p in PROJECTS.iter().filter(|p| p.launch != Launch::LinuxOnly) {
+            let inst = self.cfg.installed.get(p.id);
+            let Some(dir) = saves::save_dir(p, inst) else { continue };
+            // Projects sharing a data folder share a save: list it once.
+            if !seen.insert(dir.clone()) || (inst.is_none() && !dir.exists()) {
+                continue;
+            }
+            let info = saves::info(&dir);
+            let same = info.exists() && saves::fingerprint(&dir) == library_fp;
+            ports.push((p.id, dir, info, same));
+        }
+        self.snapshot = Some(SaveSnapshot {
+            at: Instant::now(),
+            library: saves::info(&lib),
+            library_fp,
+            meta: saves::meta(&self.cfg),
+            ports,
+            backups: saves::list_backups(&self.cfg),
+        });
     }
 
     fn rescan(&mut self) {
@@ -193,11 +312,40 @@ impl App {
                     let old = self.cache.entries.get(&id).map(|(_, l)| l.clone()).unwrap_or_default();
                     self.rel.insert(id, Rel::Failed(e, old));
                 }
+                Msg::SelfCheck(r) => self.self_update = Some(r),
+                Msg::Done(r, change) => {
+                    self.busy = None;
+                    self.snapshot = None;
+                    match change {
+                        Change::None => {}
+                        Change::PortsRoot(root, moved) => {
+                            for (id, dir) in moved {
+                                if let Some(i) = self.cfg.installed.get_mut(&id) {
+                                    i.dir = dir;
+                                }
+                            }
+                            config::set_ports_root(root.clone());
+                            self.cfg.ports_root = root;
+                        }
+                        Change::CacheRoot(root) => self.cfg.cache_root = root,
+                        Change::SavesRoot(root) => self.cfg.saves_root = root,
+                    }
+                    self.cfg.save();
+                    match r {
+                        Ok(m) => self.say(m, GREEN),
+                        Err(e) => self.say(e, RED),
+                    }
+                }
                 Msg::Installed(id, r) => {
                     self.jobs.remove(&id);
                     let name = catalog::find(&id).map_or("", |p| p.name);
                     match r {
                         Ok(i) => {
+                            if let (Some(root), Some(p)) = (self.cfg.cache_root.clone(), catalog::find(&id))
+                                && let Err(e) = storage::apply_cache(Some(&root), p, Some(&i))
+                            {
+                                self.say(format!("{name}: its cache stays in its own place ({e})."), YELLOW);
+                            }
                             self.say(format!("{name} {} is installed.", i.tag), GREEN);
                             self.cfg.installed.insert(id, i);
                             self.cfg.save();
@@ -216,8 +364,23 @@ impl App {
                 Some(0) | None => format!("{name} closed after {} min.", secs / 60),
                 Some(c) => format!("{name} stopped with exit code {c} after {secs} s. Its logs say why (Open folder)."),
             };
-            let color = if status.success() { DIM } else { YELLOW };
+            let mut color = if status.success() { DIM } else { YELLOW };
+            let mut msg = msg;
+            let id = id.clone();
             self.running = None;
+            if self.cfg.shared_saves
+                && let (Some(p), Some(inst)) = (catalog::find(&id), self.cfg.installed.get(&id))
+            {
+                match saves::after_exit(&self.cfg, p, inst) {
+                    Ok(true) => msg.push_str(" Your progress is in your shared save."),
+                    Ok(false) => {}
+                    Err(e) => {
+                        msg.push_str(&format!(" Your save stayed in {} only: {e}", p.name));
+                        color = RED;
+                    }
+                }
+            }
+            self.snapshot = None;
             self.say(msg, color);
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -322,19 +485,23 @@ impl App {
         let vendor = sys.gpu_vendor();
         PROJECTS
             .iter()
-            .enumerate()
-            .filter(|(_, p)| p.launch != Launch::LinuxOnly)
-            .filter(|(_, p)| self.cfg.installed.contains_key(p.id) || self.pick(p).is_some())
-            .filter_map(|(i, p)| {
-                let v = match self.verdict(p) {
-                    Verdict::Pass => 30,
-                    Verdict::Unknown => 20,
-                    Verdict::Warn => 10,
+            .filter(|p| p.launch != Launch::LinuxOnly)
+            .filter(|p| self.cfg.installed.contains_key(p.id) || self.pick(p).is_some())
+            .filter_map(|p| {
+                // How well it runs on this maker's cards, as players report,
+                // less a penalty where this PC is below its recommendations.
+                let rank = match vendor {
+                    sys::GpuVendor::Nvidia => p.rank_nvidia,
+                    sys::GpuVendor::Amd => p.rank_amd,
+                    _ => (p.rank_nvidia + p.rank_amd) / 2,
+                };
+                let penalty = match self.verdict(p) {
+                    Verdict::Pass => 0,
+                    Verdict::Unknown => 5,
+                    Verdict::Warn => 25,
                     Verdict::Fail => return None,
                 };
-                let fit = if p.best_for.contains(&vendor) { 15 } else { 0 };
-                let focus = if p.best_for.len() == 1 && p.best_for[0] == vendor { 5 } else { 0 };
-                Some((v + fit + focus - i as i32, p.id))
+                Some((rank - penalty, p.id))
             })
             .max()
             .map(|(_, id)| id)
@@ -366,7 +533,7 @@ impl App {
                 self.game = Some(check);
             }
             Action::BrowseGameDir => {
-                if let Some(d) = browse_folder() {
+                if let Some(d) = browse_folder("The folder of your own GTA VI dump (holds game_scarlett_master.exe)") {
                     self.apply(Action::SetGameDir(d));
                 }
             }
@@ -388,6 +555,158 @@ impl App {
                 self.sys = None;
                 self.rescan();
             }
+            Action::View(v) => {
+                self.view = v;
+                self.snapshot = None;
+            }
+            Action::UpdateSelf => self.update_self(),
+            Action::SharedSaves(v) => {
+                self.cfg.shared_saves = v;
+                self.cfg.save();
+            }
+            Action::SaveToLibrary(id) => self.save_op(&id, true),
+            Action::LibraryToPort(id) => self.save_op(&id, false),
+            Action::ImportSave => {
+                let Some(dir) = browse_folder("A save to import (a 7952987A folder, a data folder, or one holding saves and storage)") else { return };
+                match saves::find_save(&dir) {
+                    Some(src) => match saves::into_library(&self.cfg, &src, "an imported save") {
+                        Ok(()) => self.say("Imported. It is now your shared save; the old one is in Backups.", GREEN),
+                        Err(e) => self.say(e, RED),
+                    },
+                    None => self.say("No saves folder found there (look for a 7952987A folder with saves and storage).", YELLOW),
+                }
+                self.snapshot = None;
+            }
+            Action::ExportSave => {
+                let Some(dir) = browse_folder("Where to put a copy of your shared save") else { return };
+                let to = dir.join(format!("PortHub save {}", config::now())).join(saves::TITLE);
+                match saves::copy_save(&saves::library(&self.cfg), &to) {
+                    Ok(()) => self.say(format!("Copied to {}.", to.display()), GREEN),
+                    Err(e) => self.say(format!("Could not copy: {e}"), RED),
+                }
+            }
+            Action::Restore(dir) => {
+                match saves::into_library(&self.cfg, &dir.join(saves::TITLE), "a restored backup") {
+                    Ok(()) => self.say("Restored into your shared save. The save it replaced is in Backups too.", GREEN),
+                    Err(e) => self.say(e, RED),
+                }
+                self.snapshot = None;
+            }
+            Action::ChangeFolder(f) => {
+                let title = match f {
+                    Folder::Ports => "Where to install the projects",
+                    Folder::Cache => "Where to keep the shader caches (an SSD with room)",
+                    Folder::Saves => "Where to keep your shared save and its backups",
+                };
+                if let Some(d) = browse_folder(title) {
+                    self.move_folder(f, Some(d));
+                }
+            }
+            Action::DefaultFolder(f) => self.move_folder(f, None),
+        }
+    }
+
+    fn update_self(&mut self) {
+        let Some(u) = self.newer_self() else { return };
+        let u = github::SelfUpdate { build: u.build, asset: u.asset.clone() };
+        if self.running.is_some() || !self.jobs.is_empty() || self.busy.is_some() {
+            self.say("Close the game and let installs finish before updating PortHub.", YELLOW);
+            return;
+        }
+        let progress: install::Shared = Arc::new(Mutex::new(install::Progress { stage: "Downloading PortHub".into(), ..Default::default() }));
+        self.self_job = Some(progress.clone());
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            // On success this copy quits and the new one starts.
+            let e = selfupdate::download_and_restart(&u, &progress).err().unwrap_or_default();
+            let _ = tx.send(Msg::SelfCheck(Err(format!("PortHub was not updated: {e}"))));
+            ctx.request_repaint();
+        });
+    }
+
+    fn save_op(&mut self, id: &str, to_library: bool) {
+        let Some(p) = catalog::find(id) else { return };
+        if self.running.as_ref().is_some_and(|(r, _, _)| r == id) {
+            self.say(format!("Close {} first.", p.name), YELLOW);
+            return;
+        }
+        let Some(dir) = saves::save_dir(p, self.cfg.installed.get(id)) else { return };
+        let r = if to_library { saves::into_library(&self.cfg, &dir, p.name) } else { saves::from_library(&self.cfg, &dir, p.name) };
+        match r {
+            Ok(()) if to_library => self.say(format!("{}'s save is now your shared save.", p.name), GREEN),
+            Ok(()) => self.say(format!("Your shared save is now in {}.", p.name), GREEN),
+            Err(e) => self.say(e, RED),
+        }
+        self.snapshot = None;
+    }
+
+    fn move_folder(&mut self, f: Folder, to: Option<PathBuf>) {
+        if self.running.is_some() || !self.jobs.is_empty() {
+            self.say("Close the game and let installs finish first.", YELLOW);
+            return;
+        }
+        match f {
+            Folder::Ports => {
+                let new_root = to.clone().unwrap_or_else(config::default_ports_dir);
+                if new_root == config::ports_dir() {
+                    return;
+                }
+                let installed: Vec<(String, PathBuf)> = self.cfg.installed.iter().map(|(k, v)| (k.clone(), v.dir.clone())).collect();
+                let cache_root = self.cfg.cache_root.clone();
+                let snapshot = self.cfg.installed.clone();
+                self.task("Moving the projects", move || {
+                    let mut moved = vec![];
+                    for (id, dir) in installed {
+                        let name = dir.file_name().map(|n| n.to_owned()).unwrap_or_default();
+                        let dest = new_root.join(&id).join(name);
+                        if let Err(e) = storage::move_tree(&dir, &dest) {
+                            return (Err(e), Change::PortsRoot(Some(new_root.clone()).filter(|_| to.is_some()), moved));
+                        }
+                        // A moved cache's link is not copied across drives: make it again.
+                        if let (Some(root), Some(p), Some(i)) = (&cache_root, catalog::find(&id), snapshot.get(&id)) {
+                            let mut i = i.clone();
+                            i.dir = dest.clone();
+                            let _ = storage::apply_cache(Some(root), p, Some(&i));
+                        }
+                        moved.push((id, dest));
+                    }
+                    (Ok(format!("Projects are now in {}.", new_root.display())), Change::PortsRoot(to, moved))
+                });
+            }
+            Folder::Cache => {
+                if to == self.cfg.cache_root {
+                    return;
+                }
+                let installed = self.cfg.installed.clone();
+                self.task("Moving the shader caches", move || {
+                    let mut errors = vec![];
+                    for p in PROJECTS.iter().filter(|p| p.launch != Launch::LinuxOnly) {
+                        let inst = installed.get(p.id);
+                        if matches!(p.cache, catalog::Place::Package(_)) && inst.is_none() {
+                            continue;
+                        }
+                        if let Err(e) = storage::apply_cache(to.as_deref(), p, inst) {
+                            errors.push(format!("{}: {e}", p.name));
+                        }
+                    }
+                    let msg = match &to {
+                        Some(d) => format!("Shader caches now go to {}.", d.display()),
+                        None => "Shader caches are back in each project's own place.".into(),
+                    };
+                    if errors.is_empty() { (Ok(msg), Change::CacheRoot(to)) } else { (Err(errors.join(" · ")), Change::CacheRoot(to)) }
+                });
+            }
+            Folder::Saves => {
+                let from = self.cfg.saves_dir();
+                let new = to.clone().unwrap_or_else(config::default_saves_dir);
+                if new == from {
+                    return;
+                }
+                self.task("Moving your saves", move || match storage::move_tree(&from, &new) {
+                    Ok(()) => (Ok(format!("Your shared save and backups are now in {}.", new.display())), Change::SavesRoot(to)),
+                    Err(e) => (Err(e), Change::None),
+                });
+            }
         }
     }
 
@@ -407,14 +726,35 @@ impl App {
             return;
         }
         let Some(inst) = self.cfg.installed.get(id).cloned() else { return };
+        if self.busy.is_some() {
+            self.say("Wait until the folders have moved.", YELLOW);
+            return;
+        }
+        if let Some(root) = self.cfg.cache_root.clone()
+            && let Err(e) = storage::apply_cache(Some(&root), p, Some(&inst))
+        {
+            self.say(format!("The cache could not go to your cache folder ({e}); it stays in {}'s own place.", p.name), YELLOW);
+        }
+        let mut note = None;
+        if self.cfg.shared_saves {
+            match saves::before_start(&self.cfg, p, &inst) {
+                Ok(n) => note = n,
+                Err(e) => {
+                    self.say(format!("Not started, so no save is lost: {e}"), RED);
+                    return;
+                }
+            }
+            self.snapshot = None;
+        }
         let series_s = self.console_for(p) == Console::SeriesS;
         match launch::plan(p, &inst.dir, &exe, series_s, self.cfg.skip_intro, own_launcher).and_then(|pl| launch::start(&pl)) {
             Ok(child) => {
                 self.running = Some((id.into(), child, Instant::now()));
-                self.say(
-                    format!("{} is starting. The first start compiles shaders for your card: that can take a while.", p.name),
-                    GREEN,
-                );
+                let mut msg = format!("{} is starting. The first start compiles shaders for your card: that can take a while.", p.name);
+                if let Some(n) = note {
+                    msg = format!("{n} {msg}");
+                }
+                self.say(msg, GREEN);
                 if self.cfg.minimize_on_play {
                     self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
@@ -450,12 +790,12 @@ impl App {
 }
 
 #[cfg(windows)]
-fn browse_folder() -> Option<PathBuf> {
-    rfd::FileDialog::new().set_title("The folder of your own GTA VI dump (holds game_scarlett_master.exe)").pick_folder()
+fn browse_folder(title: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title(title).pick_folder()
 }
 
 #[cfg(not(windows))]
-fn browse_folder() -> Option<PathBuf> {
+fn browse_folder(_title: &str) -> Option<PathBuf> {
     None
 }
 
@@ -483,7 +823,10 @@ impl eframe::App for App {
         egui::CentralPanel::no_frame()
             .frame(Frame::NONE.fill(BG).inner_margin(Margin::same(24)))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.detail(ui, &mut actions));
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.view {
+                    View::Projects => self.detail(ui, &mut actions),
+                    View::Saves => self.saves_view(ui, &mut actions),
+                });
             });
 
         let ctx = ui.ctx().clone();
@@ -498,7 +841,7 @@ impl eframe::App for App {
         for a in actions {
             self.apply(a);
         }
-        if self.running.is_some() || !self.jobs.is_empty() || self.toast.is_some() {
+        if self.running.is_some() || !self.jobs.is_empty() || self.toast.is_some() || self.busy.is_some() || self.self_job.is_some() || self.view == View::Saves {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
@@ -584,21 +927,29 @@ impl App {
                     actions.push(Action::Settings(true));
                 }
                 let loading = self.rel.values().any(|r| matches!(r, Rel::Loading));
-                if ui.add_enabled(!loading, egui::Button::new(if loading { "⟳  Checking…" } else { "⟳  Check for updates" })).clicked() {
+                if ui
+                    .add_enabled(!loading, egui::Button::new(if loading { "⟳  Checking…" } else { "⟳  Update ports" }))
+                    .on_hover_text("Look for new versions of every project (updates also install by themselves at each start)")
+                    .clicked()
+                {
                     actions.push(Action::Refresh);
                 }
-                ui.add_space(8.0);
-                match &self.sys {
-                    None => {
-                        ui.spinner();
-                        ui.label(RichText::new("Looking at this PC…").color(DIM));
+                if let Some(j) = &self.self_job {
+                    let g = j.lock().map(|g| g.clone()).unwrap_or_default();
+                    let pct = if g.total > 0 { g.done * 100 / g.total } else { 0 };
+                    ui.label(RichText::new(format!("Updating PortHub… {pct}%")).color(PINK));
+                } else if let Some(u) = self.newer_self() {
+                    let b = egui::Button::new(RichText::new("⬆  Update PortHub").color(Color32::WHITE).strong()).fill(PINK);
+                    if ui.add(b).on_hover_text(format!("PortHub build {} is out (this is build {}). It restarts by itself.", u.build, github::own_build())).clicked() {
+                        actions.push(Action::UpdateSelf);
                     }
-                    Some(s) => {
-                        let gpu = s.gpu().map_or("No graphics card found".to_string(), |g| format!("{}  ·  {:.0} GB", g.name, g.vram_mb as f64 / 1024.0));
-                        // Kept to one line's height: a frame here would stretch to the header's.
-                        ui.label(RichText::new(format!("  {:.0} GB RAM  ", s.ram_mb as f64 / 1024.0)).color(DIM).background_color(CARD_HI));
-                        ui.label(RichText::new(format!("  {gpu}  ")).color(TEAL).background_color(TEAL.gamma_multiply(0.14)));
-                    }
+                } else {
+                    let (text, tip) = match &self.self_update {
+                        None => ("Checking PortHub…".to_string(), "Looking for a newer PortHub".to_string()),
+                        Some(Ok(_)) => ("PortHub is up to date".to_string(), format!("Build {}", github::own_build())),
+                        Some(Err(e)) => ("PortHub update: can't check".to_string(), e.clone()),
+                    };
+                    ui.label(RichText::new(text).color(DIM).size(12.0)).on_hover_text(tip);
                 }
             });
         });
@@ -610,8 +961,9 @@ impl App {
                 Some(g) if g.ok() => {
                     ui.label(RichText::new("✔").color(GREEN));
                     ui.label(RichText::new("Game folder").color(DIM));
-                    ui.label(RichText::new(g.dir.display().to_string()).color(TEXT));
-                    ui.label(RichText::new(format!("· {} archives · {:.0} GB", g.rpf_files, g.size_gb)).color(DIM));
+                    ui.add_sized(vec2(320.0, 20.0), egui::Label::new(RichText::new(g.dir.display().to_string()).color(TEXT)).truncate())
+                        .on_hover_text(g.dir.display().to_string());
+
                 }
                 Some(g) => {
                     ui.label(RichText::new("✖").color(RED));
@@ -626,7 +978,19 @@ impl App {
                 actions.push(Action::Setup(true));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(concat!("PortHub v", env!("CARGO_PKG_VERSION"))).color(DIM).size(11.5));
+                let build = github::own_build();
+                ui.label(RichText::new(if build > 0 { format!("PortHub build {build}") } else { "PortHub (own build)".into() }).color(DIM).size(11.5));
+                match &self.sys {
+                    None => {
+                        ui.spinner();
+                        ui.label(RichText::new("Looking at this PC…").color(DIM));
+                    }
+                    Some(s) => {
+                        let gpu = s.gpu().map_or("No graphics card found".to_string(), |g| format!("{}  ·  {:.0} GB", g.name, g.vram_mb as f64 / 1024.0));
+                        ui.label(RichText::new(format!("{:.0} GB RAM", s.ram_mb as f64 / 1024.0)).color(DIM));
+                        ui.label(RichText::new(gpu).color(TEAL));
+                    }
+                }
                 if let Some((id, _, t)) = &self.running {
                     let name = catalog::find(id).map_or("", |p| p.name);
                     ui.label(RichText::new(format!("▶ {name} running · {} min", t.elapsed().as_secs() / 60)).color(GREEN));
@@ -659,13 +1023,25 @@ impl App {
     }
 
     fn sidebar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        ui.add_space(4.0);
+        ui.add_space(2.0);
+        ui.columns(2, |c| {
+            for (ui, (v, label)) in c.iter_mut().zip([(View::Projects, "🎮  Projects"), (View::Saves, "💾  Saves")]) {
+                let on = self.view == v;
+                let b = egui::Button::new(RichText::new(label).color(if on { Color32::WHITE } else { DIM }).strong())
+                    .fill(if on { PINK.gamma_multiply(0.85) } else { CARD })
+                    .min_size(vec2(ui.available_width(), 34.0));
+                if ui.add(b).clicked() {
+                    actions.push(Action::View(v));
+                }
+            }
+        });
+        ui.add_space(8.0);
         ui.label(RichText::new("PROJECTS").color(DIM).size(11.5).strong());
         ui.add_space(4.0);
         let best = self.best();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for p in PROJECTS {
-                let selected = self.cfg.selected == p.id;
+                let selected = self.cfg.selected == p.id && self.view == View::Projects;
                 let (status, scolor) = self.status(p);
                 let (icon, vcolor) = verdict_style(self.verdict(p));
                 let fill = if selected { CARD_HI } else { CARD };
@@ -702,6 +1078,7 @@ impl App {
                 }
                 if resp.clicked() {
                     actions.push(Action::Select(p.id.into()));
+                    actions.push(Action::View(View::Projects));
                 }
                 ui.add_space(6.0);
             }
@@ -897,6 +1274,200 @@ impl App {
                 ui.hyperlink_to(RichText::new("Report a problem").size(12.5), format!("{}/issues", p.url()));
             });
         });
+    }
+
+    fn saves_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        self.snapshot(false);
+        let Some(snap) = &self.snapshot else { return };
+        let title = |ui: &mut Ui, t: &str| {
+            ui.label(RichText::new(t).color(DIM).size(11.5).strong());
+            ui.add_space(4.0);
+        };
+
+        if let Some(b) = &self.busy {
+            Frame::NONE.fill(ORANGE.gamma_multiply(0.12)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(format!("{b}… Large caches take a while to cross drives; keep PortHub open.")).color(ORANGE));
+                });
+            });
+            ui.add_space(12.0);
+        }
+
+        // The shared save.
+        card(CARD).inner_margin(Margin::same(24)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Your save, in every project").font(heading(28.0)));
+            ui.label(
+                RichText::new(
+                    "All the layers write the game's saves the same way, so one save plays in any of them. PortHub keeps that save \
+                     here: before a project starts it gets this save, and when the game closes, the progress comes back here. \
+                     Nothing is overwritten without a backup first.",
+                )
+                .color(DIM),
+            );
+            ui.add_space(10.0);
+            let mut on = self.cfg.shared_saves;
+            if ui.checkbox(&mut on, RichText::new("Use one shared save in every project").strong()).changed() {
+                actions.push(Action::SharedSaves(on));
+            }
+            ui.add_space(8.0);
+            if snap.library.exists() {
+                let from = if snap.meta.from.is_empty() { String::new() } else { format!("from {} · ", snap.meta.from) };
+                ui.label(
+                    RichText::new(format!("✔  Shared save: {from}{} · {} files · {}", saves::ago(snap.library.modified.max(snap.meta.at)), snap.library.files, mb(snap.library.bytes)))
+                        .color(GREEN),
+                );
+            } else {
+                ui.label(RichText::new("The shared save is empty: it fills from the first project you play, or import one.").color(YELLOW));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("📥  Import a save…").clicked() {
+                    actions.push(Action::ImportSave);
+                }
+                if ui.add_enabled(snap.library.exists(), egui::Button::new("📤  Export a copy…")).clicked() {
+                    actions.push(Action::ExportSave);
+                }
+                if ui.button("📁  Open").clicked() {
+                    let _ = std::fs::create_dir_all(saves::library(&self.cfg));
+                    actions.push(Action::Open(saves::library(&self.cfg).display().to_string()));
+                }
+            });
+        });
+        ui.add_space(14.0);
+
+        // Each project's own copy.
+        card(CARD).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            title(ui, "SAVES IN EACH PROJECT");
+            if snap.ports.is_empty() {
+                ui.label(RichText::new("No project has a save yet.").color(DIM));
+            }
+            {
+                for (id, dir, info, same) in &snap.ports {
+                    let p = catalog::find(id).unwrap();
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(vec2(380.0, 34.0), Layout::top_down(Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(RichText::new(p.name).strong());
+                        ui.add(egui::Label::new(RichText::new(dir.display().to_string()).color(DIM).size(11.0)).truncate());
+                    });
+                    let (t, c) = if !info.exists() {
+                        ("No save".to_string(), DIM)
+                    } else if *same {
+                        ("✔ Same as shared".to_string(), GREEN)
+                    } else {
+                        (format!("Different · {}", saves::ago(info.modified)), YELLOW)
+                    };
+                    ui.allocate_ui_with_layout(vec2(170.0, 34.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(RichText::new(t).color(c));
+                    });
+                    ui.horizontal(|ui| {
+                        if info.exists() && !same && ui.button("Use as shared save").on_hover_text("Copy this project's save into the shared save (the shared one is backed up)").clicked() {
+                            actions.push(Action::SaveToLibrary(id.to_string()));
+                        }
+                        if snap.library.exists() && !same && ui.button("Put shared save here").on_hover_text("Copy the shared save into this project (its own is backed up)").clicked() {
+                            actions.push(Action::LibraryToPort(id.to_string()));
+                        }
+                    });
+                    if ui.small_button("Open").on_hover_text("Open").clicked() {
+                        actions.push(Action::Open(dir.display().to_string()));
+                    }
+                    });
+                }
+            }
+        });
+        ui.add_space(14.0);
+
+        // Backups.
+        card(CARD).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            title(ui, "BACKUPS");
+            ui.label(RichText::new("Made before every overwrite; the newest 40 are kept.").color(DIM).size(12.0));
+            ui.add_space(4.0);
+            if snap.backups.is_empty() {
+                ui.label(RichText::new("None yet.").color(DIM));
+            }
+            egui::ScrollArea::vertical().id_salt("backups").max_height(240.0).show(ui, |ui| {
+                egui::Grid::new("backups-grid").num_columns(4).spacing([14.0, 6.0]).show(ui, |ui| {
+                    for b in &snap.backups {
+                        ui.label(&b.label);
+                        ui.label(RichText::new(saves::ago(b.when)).color(DIM));
+                        ui.label(RichText::new(mb(b.bytes)).color(DIM));
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Restore").on_hover_text("Make this the shared save (the current one is backed up)").clicked() {
+                                actions.push(Action::Restore(b.dir.clone()));
+                            }
+                            if ui.small_button("Open").clicked() {
+                                actions.push(Action::Open(b.dir.display().to_string()));
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+        ui.add_space(14.0);
+
+        // Where things go.
+        card(CARD).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            title(ui, "STORAGE");
+            ui.label(RichText::new("Where PortHub puts things. Changing a folder moves what is already there; Default puts it back.").color(DIM).size(12.0));
+            ui.add_space(6.0);
+            let busy = self.busy.is_some();
+            let rows: [(Folder, &str, String, bool, String); 3] = [
+                (
+                    Folder::Ports,
+                    "Installed projects",
+                    config::ports_dir().display().to_string(),
+                    self.cfg.ports_root.is_none(),
+                    "Each project's files (a few hundred MB each).".into(),
+                ),
+                (
+                    Folder::Cache,
+                    "Shader caches",
+                    self.cfg.cache_root.as_ref().map_or("Each project's own place".to_string(), |d| d.display().to_string()),
+                    self.cfg.cache_root.is_none(),
+                    "Compiled shaders and pipelines: several GB, best on a fast SSD. Kept when you update a project.".into(),
+                ),
+                (
+                    Folder::Saves,
+                    "Shared save & backups",
+                    self.cfg.saves_dir().display().to_string(),
+                    self.cfg.saves_root.is_none(),
+                    "Small; put it somewhere you back up (a synced folder works).".into(),
+                ),
+            ];
+            egui::Grid::new("storage").num_columns(3).spacing([14.0, 12.0]).show(ui, |ui| {
+                for (f, name, path, default, note) in rows {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(RichText::new(name).strong());
+                        ui.label(RichText::new(note).color(DIM).size(11.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&path).color(TEXT));
+                        if default {
+                            pill(ui, "Default", DIM);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!busy, egui::Button::new("Change…")).clicked() {
+                            actions.push(Action::ChangeFolder(f));
+                        }
+                        if ui.add_enabled(!busy && !default, egui::Button::new("Default")).clicked() {
+                            actions.push(Action::DefaultFolder(f));
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+        });
+        let _ = &snap.library_fp;
     }
 
     fn checks(&self, ui: &mut Ui, p: &Project, verdict: Verdict) {

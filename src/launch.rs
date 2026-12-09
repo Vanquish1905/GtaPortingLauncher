@@ -73,6 +73,11 @@ pub fn plan(p: &Project, installed_dir: &Path, game_exe: &Path, series_s: bool, 
             }
             Ok(Plan { program: exe, args, cwd: root, env, console: true })
         }
+        Launch::OceanDrive => {
+            let exe = find_program(installed_dir, p.programs).ok_or("OceanDrive.exe is missing from the install. Use Repair.")?;
+            let args = vec!["--game".to_string(), game_dir.display().to_string(), "--play".into()];
+            Ok(Plan { cwd: exe.parent().unwrap().to_path_buf(), program: exe, args, env: vec![], console: false })
+        }
         Launch::OwnLauncher => unreachable!(),
         Launch::LinuxOnly => Err(format!("{} runs on Linux only.", p.name)),
     }

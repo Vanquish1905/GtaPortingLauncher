@@ -77,11 +77,17 @@ pub fn install(p: &Project, pick: &Pick, previous: Option<&Installed>, progress:
         let _ = fs::remove_file(&part);
         return Err(format!("The download is incomplete ({done} of {} bytes). Try again.", pick.asset.size));
     }
-    if let Some(d) = pick.asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:"))
+    // The hash the host keeps for the file, else the one the release lists.
+    let expected = pick.asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase).or_else(|| {
+        let list = pick.checksums.as_ref()?;
+        let text = github::agent().get(&list.browser_download_url).call().ok()?.body_mut().read_to_string().ok()?;
+        github::checksum_for(&text, &pick.asset.name)
+    });
+    if let Some(d) = &expected
         && !d.eq_ignore_ascii_case(&sha)
     {
         let _ = fs::remove_file(&part);
-        return Err("The download does not match the file on GitHub (SHA-256 differs). Nothing was installed.".into());
+        return Err("The download does not match the SHA-256 its project published. Nothing was installed.".into());
     }
 
     // 3. Unpack into a fresh folder beside any older version.
@@ -125,7 +131,8 @@ pub fn install(p: &Project, pick: &Pick, previous: Option<&Installed>, progress:
         for d in KEEP_DIRS {
             for (o, n) in [(old_root.join(d), new_root.join(d)), (old_root.join("bin").join(d), new_root.join("bin").join(d))] {
                 // The release's own dlss/fsr folders win over old ones.
-                if o.is_dir() && !(matches!(*d, "dlss" | "fsr") && n.is_dir()) {
+                // A junction (a cache moved elsewhere) moves as the link itself.
+                if (o.is_dir() || is_link(&o)) && !(matches!(*d, "dlss" | "fsr") && n.is_dir()) {
                     merge_move(&o, &n);
                 }
             }
@@ -141,11 +148,18 @@ pub fn install(p: &Project, pick: &Pick, previous: Option<&Installed>, progress:
         let _ = fs::remove_dir_all(&prev.dir);
     }
 
-    Ok(Installed { tag: pick.tag.clone(), dir: dest, asset: pick.asset.name.clone(), sha256: sha, installed_at: config::now() })
+    Ok(Installed { tag: pick.tag.clone(), dir: dest, asset: pick.asset.name.clone(), sha256: sha, verified: expected.is_some(), installed_at: config::now() })
 }
 
 /// Moves `from` into `to`; where both have a file, `from`'s (the player's) wins.
-fn merge_move(from: &Path, to: &Path) {
+pub fn merge_move(from: &Path, to: &Path) {
+    if is_link(from) {
+        // Never reach through a link: move the link, or leave it.
+        if !to.exists() {
+            let _ = fs::rename(from, to);
+        }
+        return;
+    }
     if !to.exists() {
         if let Some(parent) = to.parent() {
             let _ = fs::create_dir_all(parent);
@@ -168,6 +182,32 @@ fn merge_move(from: &Path, to: &Path) {
             }
         }
     }
+}
+
+/// Whether `p` is a symbolic link or junction (never followed when deleting).
+pub fn is_link(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Copies a folder tree; files already at `to` are replaced.
+pub fn copy_tree(from: &Path, to: &Path) -> std::io::Result<u64> {
+    fs::create_dir_all(to)?;
+    let mut n = 0;
+    for e in fs::read_dir(from)? {
+        let e = e?;
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        let t = e.file_type()?;
+        if t.is_symlink() {
+            // A moved cache's link: made again where it is needed.
+            continue;
+        }
+        if t.is_dir() {
+            n += copy_tree(&src, &dst)?;
+        } else {
+            n += fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(n)
 }
 
 /// Finds one of `names` (any case) up to four folders down.
@@ -224,6 +264,7 @@ mod tests {
                 size: 0,
                 digest: None,
             },
+            checksums: None,
         };
         let progress: Shared = Default::default();
         let first = install(p, &mk("v1"), None, &progress).expect("first install");
@@ -234,6 +275,24 @@ mod tests {
         let second = install(p, &mk("v2"), Some(&first), &progress).expect("update");
         assert_eq!(fs::read(second.dir.join("data/7952987A/saves/slot0")).unwrap(), b"save");
         assert!(!first.dir.exists(), "the old version is removed");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Reads Ocean Drive's releases from its own server, picks the Windows
+    /// package, and installs it checked against the SHA-256 in stable.json.
+    #[test]
+    #[ignore]
+    fn installs_ocean_drive_from_its_own_server_verified() {
+        let home = std::env::temp_dir().join(format!("porthub-od-{}", std::process::id()));
+        unsafe { std::env::set_var("LOCALAPPDATA", &home) };
+        let p = crate::catalog::find("oceandrive").unwrap();
+        let releases = github::releases(p).expect("release list");
+        let pick = github::pick(&releases, &p.asset_rules.iter().map(|s| s.to_string()).collect::<Vec<_>>(), false).expect("a Windows build");
+        assert!(pick.asset.name.ends_with("windows-x64.zip"), "{}", pick.asset.name);
+        assert!(pick.checksums.is_some(), "stable.json found");
+        let i = install(p, &pick, None, &Shared::default()).expect("install");
+        assert!(i.verified, "checked against stable.json");
+        assert!(find_program(&i.dir, p.programs).is_some(), "OceanDrive.exe is in the package");
         let _ = fs::remove_dir_all(&home);
     }
 }

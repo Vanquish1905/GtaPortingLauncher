@@ -19,6 +19,9 @@ jobs:
       - name: Test
         run: cargo test --release
       - name: Build
+        env:
+          # PortHub compares this with the release's to offer "Update PortHub".
+          PORTHUB_BUILD: ${{ github.run_number }}
         run: cargo build --release
       - name: Rename
         shell: pwsh
@@ -34,4 +37,4 @@ jobs:
         run: |
           $hash = (Get-FileHash PortHub.exe -Algorithm SHA256).Hash
           gh release delete latest --yes --cleanup-tag 2>$null
-          gh release create latest PortHub.exe --title "PortHub (latest build)" --notes "Built from $env:GITHUB_SHA. SHA-256 of PortHub.exe: $hash"
+          gh release create latest PortHub.exe --title "PortHub build $env:GITHUB_RUN_NUMBER" --notes "Built from $env:GITHUB_SHA. SHA-256 of PortHub.exe: $hash"
