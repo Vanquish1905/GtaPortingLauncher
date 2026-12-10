@@ -85,6 +85,30 @@ project's own public page and downloads from there; it does not host, mirror or 
 PortHub is not affiliated with them, Rockstar Games, Take-Two or Microsoft. An author who wants
 their project taken off the list can open an issue.
 
+## Mods and mod menus
+
+The **Mods** tab lists a few mods and menus that PortHub can download and set up for you. Download a mod once, then
+tick the ports to use it with ("pairing"). Before a paired port starts, PortHub copies the mod into the folder that port
+loads mods from (for most ports, a `mods` folder beside its own program, so every port has its own set). When you
+untick it, PortHub takes out only the files it put there, puts back any file the mod had replaced, and leaves the mod's
+own settings. Mods update by themselves, like the ports.
+
+A mod is only listed if it is open source (code and licence public), is made for offline story mode, installs by
+copying files (no injector, no patched game files) and is published on its author's own release page:
+
+| Mod | Licence | For | Opens with |
+|---|---|---|---|
+| [Kerosene](https://github.com/ACDevkit/Kerosene) | MIT | VIctory and forks, Ocean Drive, Darner, larp builds, Vodka | F7 (Darner F6, Vodka F4) |
+| [ViceHook + ViceMenu](https://github.com/0x000NULL/vicehook) | MIT | VIctory and forks, Ocean Drive, larp builds | F4 |
+| [WorldSmith](https://git.gtahub.st/WorldSmith/WorldSmithTrainerVI) | GPL-3.0 | Darner, VIctory and forks, larp builds, Vodka | F8 |
+| [VISE](https://github.com/letilav0/VISE) | MIT | VIctory and forks, larp builds | F4 / Insert |
+| [SDK Trainer](https://git.gtahub.st/jack/trainer) (with the [modsdk](https://git.gtahub.st/jack/mod-sdk) loader) | MIT | Darner, larp builds | F5 |
+
+Kerosene ships ViceHook itself, so PortHub won't pair both with one port, and it refuses any two mods that would write
+the same file. You can also add a mod you downloaded yourself (`.zip`, `.7z`, `.asi` or `.dll`) with **Add a mod from
+a file**. Nothing is ever put into your game folder. Mods are made by other people: PortHub does not check what they do
+in game. Never use mods or menus online.
+
 ## Getting it
 
 Download `PortHub.exe` from the [latest release](../../releases/tag/latest). Each push to

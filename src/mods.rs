@@ -1,0 +1,943 @@
+//! Mods and mod menus: a short, checked list of open-source, story-mode-only
+//! mods PortHub can fetch from their authors' own release pages, mods the
+//! player adds from a file, and pairing them with ports.
+//!
+//! A pairing is applied by copying the mod's files into the folder the
+//! port loads mods from (for most ports, a `mods` folder beside its own
+//! program, so each port has its own set). PortHub records every file it
+//! puts there, backs up any file it would replace, and takes out only its
+//! own files again. Nothing ever goes into the game's folder.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::catalog::{Host, Project};
+use crate::config::{self, Config, Installed};
+use crate::github::{self, Asset, Release};
+use crate::install::{self, Shared};
+
+/// The runtimes mods are built for. A port is one of these by the program
+/// it ships.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Family {
+    Victory,
+    Larp,
+    Vodka,
+    Darner,
+    Ocean,
+}
+
+impl Family {
+    pub fn label(self) -> &'static str {
+        match self {
+            Family::Victory => "VIctory and its forks",
+            Family::Larp => "larp builds (CNF, LarpCity, larp-amd...)",
+            Family::Vodka => "Vodka",
+            Family::Darner => "Darner",
+            Family::Ocean => "Ocean Drive",
+        }
+    }
+}
+
+/// Where a part of a mod goes.
+#[derive(Clone, Copy, Debug)]
+pub enum To {
+    /// The port's mods folder (and a folder inside it).
+    Mods(&'static str),
+    /// Beside the port's program (loaders such as `xinput1_4.dll`).
+    Program,
+}
+
+/// What of the release is taken, found by an anchor file in it.
+#[derive(Clone, Copy, Debug)]
+pub enum Take {
+    /// The anchor file alone.
+    File,
+    /// Everything in the anchor's folder (subfolders too).
+    Siblings,
+    /// The anchor's folder itself, under its own name.
+    Folder,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Put {
+    pub anchor: &'static str,
+    pub take: Take,
+    pub to: To,
+    /// Fine if the release has no such file.
+    pub optional: bool,
+}
+
+/// One download of a mod and the ports it is for (some mods ship a zip
+/// per runtime).
+pub struct Variant {
+    pub families: &'static [Family],
+    /// Lower-case words the release file's name must (`+`) or must not
+    /// (`-`) hold.
+    pub rules: &'static [&'static str],
+    pub puts: &'static [Put],
+}
+
+pub struct ModDef {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub owner: &'static str,
+    pub repo: &'static str,
+    pub host: Host,
+    pub license: &'static str,
+    pub tagline: &'static str,
+    pub about: &'static str,
+    /// The key that opens it in game.
+    pub key: &'static str,
+    pub variants: &'static [Variant],
+    /// Mods it runs on, paired along with it.
+    pub requires: &'static [&'static str],
+    /// Mods it must not run beside.
+    pub conflicts: &'static [&'static str],
+    /// A base other mods need, with no menu of its own.
+    pub loader: bool,
+}
+
+impl ModDef {
+    pub fn url(&self) -> String {
+        match self.host {
+            Host::GitHub => format!("https://github.com/{}/{}", self.owner, self.repo),
+            Host::Gitea(h) => format!("https://{h}/{}/{}", self.owner, self.repo),
+            Host::Manual(page) => page.to_string(),
+        }
+    }
+    pub fn api_releases(&self) -> String {
+        match self.host {
+            Host::GitHub => format!("https://api.github.com/repos/{}/{}/releases?per_page=10", self.owner, self.repo),
+            Host::Gitea(h) => format!("https://{h}/api/v1/repos/{}/{}/releases?limit=10", self.owner, self.repo),
+            Host::Manual(_) => String::new(),
+        }
+    }
+    pub fn host_name(&self) -> &'static str {
+        match self.host {
+            Host::GitHub => "github.com",
+            Host::Gitea(h) => h,
+            Host::Manual(_) => "its page",
+        }
+    }
+    pub fn families(&self) -> Vec<Family> {
+        let mut v: Vec<Family> = vec![];
+        for f in self.variants.iter().flat_map(|v| v.families.iter()) {
+            if !v.contains(f) {
+                v.push(*f);
+            }
+        }
+        v
+    }
+    pub fn variant_for(&self, f: Family) -> Option<usize> {
+        self.variants.iter().position(|v| v.families.contains(&f))
+    }
+}
+
+const fn put(anchor: &'static str, take: Take, to: To) -> Put {
+    Put { anchor, take, to, optional: false }
+}
+const fn maybe(anchor: &'static str, take: Take, to: To) -> Put {
+    Put { anchor, take, to, optional: true }
+}
+
+use Family::*;
+
+/// Only mods that are open source (licence and code public), say they are
+/// for offline story mode only, install by copying files (no injector, no
+/// patched game files), and are published on their author's own release
+/// page are listed.
+pub static MODS: &[ModDef] = &[
+    ModDef {
+        id: "kerosene",
+        name: "Kerosene",
+        owner: "ACDevkit",
+        repo: "Kerosene",
+        host: Host::GitHub,
+        license: "MIT",
+        tagline: "Story-mode menu: play as any NPC, spawn, teleport, outfits, addons",
+        about: "A full story-mode menu built on ViceHook: take over any person or animal in the street, save \
+                outfits, spawn vehicles and people, teleport, weather and time, with pages other mods can add to. \
+                It ships ViceHook itself, so pair it instead of ViceHook, not with it. Offline only.",
+        key: "F7 (Darner: F6, Vodka: F4)",
+        variants: &[
+            Variant {
+                families: &[Victory, Ocean, Darner],
+                rules: &["+kerosene", "+victory-darner", "+.zip"],
+                puts: &[put("Kerosene.asi", Take::Siblings, To::Mods(""))],
+            },
+            Variant {
+                families: &[Larp, Vodka],
+                rules: &["+kerosene", "+larp", "-victory", "+.zip"],
+                puts: &[put("Kerosene.asi", Take::Siblings, To::Mods("")), maybe("xinput1_4.dll", Take::File, To::Program)],
+            },
+        ],
+        requires: &[],
+        conflicts: &["vicehook"],
+        loader: false,
+    },
+    ModDef {
+        id: "vicehook",
+        name: "ViceHook + ViceMenu",
+        owner: "0x000NULL",
+        repo: "vicehook",
+        host: Host::GitHub,
+        license: "MIT",
+        tagline: "Script hook, .asi plugin loader and the ViceMenu trainer",
+        about: "The script hook many GTA VI mods are built on, with its own trainer (ViceMenu): player, vehicles, \
+                weapons, world and a native console. Loads other .asi plugins placed beside it. Offline story mode only; \
+                nothing in it touches online play.",
+        key: "F4 (pad: RB + d-pad right)",
+        variants: &[Variant {
+            families: &[Victory, Ocean, Larp],
+            rules: &["+vicehook", "+.zip"],
+            puts: &[put("ViceHook.dll", Take::File, To::Mods("")), maybe("ViceMenu.asi", Take::File, To::Mods(""))],
+        }],
+        requires: &[],
+        conflicts: &["kerosene"],
+        loader: false,
+    },
+    ModDef {
+        id: "worldsmith",
+        name: "WorldSmith",
+        owner: "WorldSmith",
+        repo: "WorldSmithTrainerVI",
+        host: Host::Gitea("git.gtahub.st"),
+        license: "GPL-3.0",
+        tagline: "Single-player trainer: one file, works on Darner, larp, VIctory and Vodka",
+        about: "An open-source trainer menu in one DLL: player, vehicles, weapons, world, teleports, saved positions \
+                and people, shared by every port. For single-player only.",
+        key: "F8 (pad: RB + d-pad left)",
+        variants: &[Variant {
+            families: &[Darner, Victory, Larp, Vodka],
+            rules: &["+worldsmith", "+.zip"],
+            puts: &[put("worldsmith.dll", Take::File, To::Mods(""))],
+        }],
+        requires: &[],
+        conflicts: &[],
+        loader: false,
+    },
+    ModDef {
+        id: "vise",
+        name: "VISE",
+        owner: "letilav0",
+        repo: "VISE",
+        host: Host::GitHub,
+        license: "MIT",
+        tagline: "Mod loader with Luau scripts, mouse & keyboard, and the VISE Menu",
+        about: "VI Script Extender: loads .asi plugins and hot-reloading Luau scripts, adds mouse and keyboard play \
+                and a built-in trainer menu. It sits beside the port's program as xinput1_4.dll (any file it \
+                replaces is backed up). For offline single-player.",
+        key: "F4 or Insert (pad: RB + d-pad left)",
+        variants: &[Variant {
+            families: &[Victory, Larp],
+            rules: &["+vise-runner-bundle", "+windows", "+.zip"],
+            puts: &[put("vise_core.dll", Take::Siblings, To::Program)],
+        }],
+        requires: &[],
+        conflicts: &[],
+        loader: false,
+    },
+    ModDef {
+        id: "modsdk",
+        name: "modsdk loader",
+        owner: "jack",
+        repo: "mod-sdk",
+        host: Host::Gitea("git.gtahub.st"),
+        license: "MIT",
+        tagline: "Mod loader for Darner and LarpCity (needed by SDK Trainer)",
+        about: "A mod loader and SDK for story mode, with a quick menu and pause-menu settings for the mods made \
+                with it. PortHub pairs it on its own with the mods that need it.",
+        key: "F5 (quick menu; pad: LB + RB)",
+        variants: &[Variant {
+            families: &[Darner, Larp],
+            rules: &["+modsdk", "+runtime", "+.zip"],
+            puts: &[put("modsdk.dll", Take::Siblings, To::Mods(""))],
+        }],
+        requires: &[],
+        conflicts: &[],
+        loader: true,
+    },
+    ModDef {
+        id: "sdk-trainer",
+        name: "SDK Trainer",
+        owner: "jack",
+        repo: "trainer",
+        host: Host::Gitea("git.gtahub.st"),
+        license: "MIT",
+        tagline: "Trainer for Darner and LarpCity, on the modsdk loader",
+        about: "Player, vehicles, weapons, law, world, spawning, teleports and a HUD, in modsdk's quick menu and \
+                pause-menu settings. Comes with the modsdk loader.",
+        key: "F5 (pad: LB + RB)",
+        variants: &[Variant {
+            families: &[Darner, Larp],
+            rules: &["+sdk_trainer", "+.zip"],
+            puts: &[put("mod.toml", Take::Folder, To::Mods("modsdk\\mods"))],
+        }],
+        requires: &["modsdk"],
+        conflicts: &[],
+        loader: false,
+    },
+];
+
+pub fn get(id: &str) -> Option<&'static ModDef> {
+    MODS.iter().find(|m| m.id == id)
+}
+
+/// A mod PortHub has fetched: one folder per download (variant).
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ModInstalled {
+    pub tag: String,
+    pub page: String,
+    /// Per variant, the unpacked release (empty where it was not found).
+    pub dirs: Vec<PathBuf>,
+    pub verified: bool,
+    pub installed_at: u64,
+}
+
+/// A mod the player added from a file.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CustomMod {
+    pub id: String,
+    pub name: String,
+    pub dir: PathBuf,
+}
+
+/// A file PortHub put into a port's folder.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct Placed {
+    pub port: String,
+    pub mod_id: String,
+    pub dest: PathBuf,
+    pub sha256: String,
+    /// The file that was there before, kept to put back.
+    pub backup: Option<PathBuf>,
+}
+
+fn store() -> PathBuf {
+    config::home().join("mods")
+}
+
+// ---------------------------------------------------------------- fetching
+
+fn matches(name: &str, rules: &[&str]) -> bool {
+    let n = name.to_ascii_lowercase();
+    rules.iter().all(|r| {
+        let (op, w) = r.split_at(1);
+        match op {
+            "+" => n.contains(w),
+            "-" => !n.contains(w),
+            _ => true,
+        }
+    })
+}
+
+fn is_loose(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.ends_with(".dll") || n.ends_with(".asi")
+}
+
+/// The newest release holding a file for the mod's first download: a
+/// stable one, else a test build (many mods only publish those).
+pub fn newest(def: &ModDef, releases: &[Release]) -> Option<Release> {
+    let first = def.variants.first()?;
+    let has = |r: &Release| r.assets.iter().any(|a| matches(&a.name, first.rules)) || r.assets.iter().any(|a| is_loose(&a.name));
+    let live = || releases.iter().filter(|r| !r.draft);
+    live().find(|r| !r.prerelease && has(r)).or_else(|| live().find(|r| has(r))).cloned()
+}
+
+/// Downloads and unpacks every download of a mod from its newest release.
+pub fn install(def: &ModDef, releases: &[Release], progress: &Shared) -> Result<ModInstalled, String> {
+    let rel = newest(def, releases).ok_or_else(|| format!("{} has no release with a Windows file yet.", def.name))?;
+    let checksums = rel.assets.iter().find(|a| github::is_checksums(&a.name)).cloned();
+    let base = store().join(def.id).join(install::safe_name(&rel.tag_name));
+    let staging = store().join(def.id).join(format!("{}.unpacking", install::safe_name(&rel.tag_name)));
+    let _ = fs::remove_dir_all(&staging);
+    let mut dirs = vec![];
+    let mut verified = true;
+    for (i, v) in def.variants.iter().enumerate() {
+        let out = staging.join(i.to_string());
+        fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+        // The variant's zip, else (for mods that ship loose files) every
+        // .dll and .asi of the release.
+        let assets: Vec<Asset> = match rel.assets.iter().find(|a| matches(&a.name, v.rules)) {
+            Some(a) => vec![a.clone()],
+            None if def.variants.len() == 1 => rel.assets.iter().filter(|a| is_loose(&a.name)).cloned().collect(),
+            None => vec![],
+        };
+        if assets.is_empty() {
+            dirs.push(PathBuf::new());
+            continue;
+        }
+        for a in &assets {
+            let (part, _sha, ok) = install::fetch(a, checksums.as_ref(), progress)?;
+            verified &= ok;
+            if let Err(e) = unpack(&part, &a.name, &out) {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(e);
+            }
+        }
+        for p in v.puts.iter().filter(|p| !p.optional) {
+            if install::find_program(&out, &[p.anchor]).is_none() {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(format!(
+                    "{}'s release {} does not hold {}: it may have changed how it ships. Nothing was changed.",
+                    def.name, rel.tag_name, p.anchor
+                ));
+            }
+        }
+        dirs.push(base.join(i.to_string()));
+    }
+    if dirs.iter().all(|d| d.as_os_str().is_empty()) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!("{}'s release {} has no file PortHub knows.", def.name, rel.tag_name));
+    }
+    let _ = fs::remove_dir_all(&base);
+    fs::rename(&staging, &base).map_err(|e| format!("Could not finish the install: {e}"))?;
+    // Older versions are no longer needed (files in ports are copies).
+    if let Ok(rd) = fs::read_dir(store().join(def.id)) {
+        for e in rd.flatten() {
+            if e.path() != base {
+                let _ = fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    Ok(ModInstalled { tag: rel.tag_name.clone(), page: rel.html_url.clone(), dirs, verified, installed_at: config::now() })
+}
+
+/// Unpacks a zip, .7z or a lone .dll/.asi into `out`, refusing game files.
+fn unpack(part: &Path, name: &str, out: &Path) -> Result<(), String> {
+    let lower = name.to_ascii_lowercase();
+    let r = if lower.ends_with(".zip") {
+        let f = fs::File::open(part).map_err(|e| e.to_string())?;
+        let mut zip = zip::ZipArchive::new(f).map_err(|e| format!("{name} is not a readable zip: {e}"))?;
+        if zip.file_names().any(|n| n.is_ok_and(|n| install::is_game_file(&n))) {
+            Err(install::GAME_FILES.to_string())
+        } else {
+            zip.extract(out).map_err(|e| format!("Unpacking {name} failed: {e}"))
+        }
+    } else if lower.ends_with(".7z") {
+        sevenz_rust2::decompress_file(part, out).map_err(|e| format!("Unpacking {name} failed: {e}")).and_then(|_| {
+            if install::holds_game_files(out) { Err(install::GAME_FILES.to_string()) } else { Ok(()) }
+        })
+    } else if is_loose(&lower) {
+        let file = Path::new(name).file_name().map(|n| n.to_owned()).unwrap_or_default();
+        fs::copy(part, out.join(file)).map(|_| ()).map_err(|e| format!("Could not place {name}: {e}"))
+    } else {
+        Err(format!("{name} is not a zip, .7z, .dll or .asi."))
+    };
+    let _ = fs::remove_file(part);
+    r
+}
+
+/// Adds a mod from a file the player picked (.zip, .7z, .dll or .asi).
+pub fn add_custom(cfg: &Config, file: &Path) -> Result<CustomMod, String> {
+    let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "mod".into());
+    let mut id = format!("custom-{}", install::safe_name(&stem.to_ascii_lowercase()));
+    let mut n = 2;
+    while cfg.custom_mods.iter().any(|m| m.id == id) {
+        id = format!("custom-{}-{n}", install::safe_name(&stem.to_ascii_lowercase()));
+        n += 1;
+    }
+    let dir = store().join(&id);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let tmp = config::home().join("downloads").join(format!("{id}.part"));
+    let _ = fs::create_dir_all(tmp.parent().unwrap_or(Path::new(".")));
+    fs::copy(file, &tmp).map_err(|e| format!("Could not read {name}: {e}"))?;
+    if let Err(e) = unpack(&tmp, &name, &dir) {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    if custom_anchor(&dir).is_none() {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(format!("{name} holds no .dll or .asi mod file."));
+    }
+    Ok(CustomMod { id, name: stem, dir })
+}
+
+/// The shallowest .asi or .dll in a custom mod: it and everything beside
+/// it go into the mods folder.
+fn custom_anchor(dir: &Path) -> Option<PathBuf> {
+    let mut level = vec![dir.to_path_buf()];
+    for _ in 0..5 {
+        let mut next = vec![];
+        for d in &level {
+            let mut entries: Vec<_> = fs::read_dir(d).ok()?.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            if let Some(f) = entries.iter().find(|p| p.is_file() && is_loose(&p.to_string_lossy())) {
+                return Some(f.clone());
+            }
+            next.extend(entries.into_iter().filter(|p| p.is_dir()));
+        }
+        level = next;
+    }
+    None
+}
+
+// ---------------------------------------------------------------- ports
+
+/// Where a port loads mods from.
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub family: Family,
+    pub program_dir: PathBuf,
+    pub mods_dir: PathBuf,
+    /// The mods folder is shared with other ports of the family (in
+    /// `%LOCALAPPDATA%`): it holds only the playing port's mods.
+    pub shared: bool,
+    /// Other folders the port also loads mods from.
+    pub also: Vec<PathBuf>,
+}
+
+const RUNTIMES: &[(Family, &[&str])] = &[
+    (Vodka, &["vodka.exe"]),
+    (Ocean, &["OceanDrive.exe"]),
+    (Darner, &["darner.exe"]),
+    (Larp, &["larp.exe", "MiniXS.exe", "bandaid.exe"]),
+    (Victory, &["victory.exe", "victory-amd.exe", "luna.exe", "luna-new.exe", "vesper.exe"]),
+];
+
+/// The port's runtime and its mods folder, if PortHub knows them.
+pub fn target(inst: &Installed) -> Option<Target> {
+    let (family, exe) = RUNTIMES.iter().find_map(|(f, names)| install::find_program(&inst.dir, names).map(|e| (*f, e)))?;
+    let program_dir = exe.parent()?.to_path_buf();
+    let in_bin = program_dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin"));
+    let root_mods = program_dir.parent().filter(|_| in_bin).map(|r| r.join("mods"));
+    let local = |rel: &str| config::local_join(rel);
+    let t = match family {
+        Darner => Target { family, mods_dir: local("darner\\mods"), shared: true, also: vec![], program_dir },
+        Ocean => Target { family, mods_dir: local("victory\\mods"), shared: true, also: vec![], program_dir },
+        Victory => Target {
+            family,
+            mods_dir: program_dir.join("mods"),
+            shared: false,
+            also: root_mods.into_iter().chain([local("victory\\mods")]).collect(),
+            program_dir,
+        },
+        Larp | Vodka => Target {
+            family,
+            mods_dir: program_dir.join("mods"),
+            shared: false,
+            also: root_mods.into_iter().chain([local("larp\\mods")]).collect(),
+            program_dir,
+        },
+    };
+    Some(t)
+}
+
+/// A listed mod's folder and parts for a family.
+fn parts(cfg: &Config, def: &ModDef, family: Family) -> Result<(PathBuf, &'static [Put]), String> {
+    let v = def.variant_for(family).ok_or_else(|| format!("{} is not made for {}.", def.name, family.label()))?;
+    let inst = cfg.mods.get(def.id).ok_or_else(|| format!("{} is not downloaded yet.", def.name))?;
+    let dir = inst
+        .dirs
+        .get(v)
+        .filter(|d| d.is_dir())
+        .ok_or_else(|| format!("{} {} has no download for {}: update it.", def.name, inst.tag, family.label()))?;
+    Ok((dir.clone(), def.variants[v].puts))
+}
+
+/// Files that never go into a port: installers and documents.
+fn skipped(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    [".cmd", ".bat", ".ps1", ".exe", ".lnk", ".url", ".md"].iter().any(|e| n.ends_with(e))
+}
+
+fn walk(dir: &Path, rel: &Path, out: &mut Vec<(PathBuf, PathBuf)>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let r = rel.join(e.file_name());
+        if p.is_dir() {
+            walk(&p, &r, out);
+        } else if !skipped(&e.file_name().to_string_lossy()) {
+            out.push((p, r));
+        }
+    }
+}
+
+/// The files a mod puts into a port, as (source, destination).
+pub fn files(cfg: &Config, id: &str, t: &Target) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let mut out = vec![];
+    let Some(def) = get(id) else {
+        // A mod added by hand: its shallowest .dll/.asi and all beside it.
+        let m = cfg.custom_mods.iter().find(|m| m.id == id).ok_or_else(|| format!("No mod {id}."))?;
+        let anchor = custom_anchor(&m.dir).ok_or_else(|| format!("{}'s files are gone: add it again.", m.name))?;
+        let mut list = vec![];
+        walk(anchor.parent().unwrap_or(&m.dir), Path::new(""), &mut list);
+        out.extend(list.into_iter().map(|(s, r)| (s, t.mods_dir.join(r))));
+        return Ok(out);
+    };
+    let (dir, puts) = parts(cfg, def, t.family)?;
+    for p in puts {
+        let Some(anchor) = install::find_program(&dir, &[p.anchor]) else {
+            if p.optional {
+                continue;
+            }
+            return Err(format!("{} is missing from {}'s files: download it again.", p.anchor, def.name));
+        };
+        let base = match p.to {
+            To::Mods(sub) => config::join_rel(&t.mods_dir, sub),
+            To::Program => t.program_dir.clone(),
+        };
+        let folder = anchor.parent().unwrap_or(&dir).to_path_buf();
+        match p.take {
+            Take::File => out.push((anchor.clone(), base.join(anchor.file_name().unwrap_or_default()))),
+            Take::Siblings | Take::Folder => {
+                let mut list = vec![];
+                walk(&folder, Path::new(""), &mut list);
+                let base = match p.take {
+                    Take::Folder => base.join(folder.file_name().unwrap_or_default()),
+                    _ => base,
+                };
+                out.extend(list.into_iter().map(|(s, r)| (s, base.join(r))));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The mods to put into a port: those paired with it, and what they need.
+pub fn wanted(cfg: &Config, port: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for id in cfg.pairs.get(port).into_iter().flatten() {
+        for need in get(id).map(|d| d.requires).unwrap_or(&[]) {
+            if !out.iter().any(|x| x == need) {
+                out.push(need.to_string());
+            }
+        }
+        if !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
+/// Why a mod cannot be paired with a port, if it cannot.
+pub fn blocker(cfg: &Config, port: &str, id: &str, t: &Target) -> Option<String> {
+    let name = |i: &str| get(i).map(|d| d.name.to_string()).or_else(|| cfg.custom_mods.iter().find(|m| m.id == i).map(|m| m.name.clone())).unwrap_or_else(|| i.to_string());
+    if let Some(def) = get(id) {
+        if def.variant_for(t.family).is_none() {
+            return Some(format!("not made for {}", t.family.label()));
+        }
+        for other in cfg.pairs.get(port).into_iter().flatten() {
+            if def.conflicts.contains(&other.as_str()) || get(other).is_some_and(|o| o.conflicts.contains(&id)) {
+                return Some(format!("can't run beside {}", name(other)));
+            }
+        }
+    }
+    // Two mods writing the same file can't both be used.
+    let mine: Vec<PathBuf> = files(cfg, id, t).ok()?.into_iter().map(|(_, d)| d).collect();
+    for other in wanted(cfg, port).iter().filter(|o| *o != id && !get(id).is_some_and(|d| d.requires.contains(&o.as_str()))) {
+        if let Ok(theirs) = files(cfg, other, t)
+            && theirs.iter().any(|(_, d)| mine.contains(d) && !d.to_string_lossy().to_ascii_lowercase().ends_with(".ini"))
+        {
+            return Some(format!("uses the same files as {}", name(other)));
+        }
+    }
+    None
+}
+
+/// Puts a port's paired mods into its folders and takes out the ones
+/// PortHub put there that are no longer paired. Gives a short report.
+pub fn apply(cfg: &mut Config, p: &Project) -> Result<String, String> {
+    let Some(inst) = cfg.installed.get(p.id).cloned() else { return Ok(String::new()) };
+    let Some(t) = target(&inst) else {
+        clear(cfg, p.id);
+        return Ok(String::new());
+    };
+    let mut want: Vec<(String, PathBuf, PathBuf)> = vec![];
+    let mut problems = vec![];
+    for id in wanted(cfg, p.id) {
+        match files(cfg, &id, &t) {
+            Ok(list) => {
+                for (s, d) in list {
+                    if !want.iter().any(|(_, _, x)| *x == d) {
+                        want.push((id.clone(), s, d));
+                    }
+                }
+            }
+            Err(e) => problems.push(e),
+        }
+    }
+
+    // 1. Take out what is no longer wanted (and forget files that are gone).
+    let mut kept = vec![];
+    for e in std::mem::take(&mut cfg.placed) {
+        let here = e.port == p.id || (t.shared && e.dest.starts_with(&t.mods_dir));
+        if !here {
+            kept.push(e);
+            continue;
+        }
+        if !e.dest.exists() {
+            continue;
+        }
+        if want.iter().any(|(_, _, d)| *d == e.dest) {
+            kept.push(e);
+            continue;
+        }
+        remove_placed(&e, &t);
+    }
+    cfg.placed = kept;
+
+    // 2. Put in what is wanted.
+    let mut added = 0;
+    let backups = config::home().join("mod-backups").join(p.id).join(config::now().to_string());
+    for (id, src, dest) in &want {
+        let sha = install::hash_file(src)?;
+        let ours = cfg.placed.iter().position(|e| e.dest == *dest);
+        if dest.is_file() {
+            let now = install::hash_file(dest).unwrap_or_default();
+            if now == sha {
+                match ours {
+                    Some(i) => {
+                        cfg.placed[i].sha256 = sha;
+                        cfg.placed[i].mod_id = id.clone();
+                        cfg.placed[i].port = p.id.to_string();
+                    }
+                    None => cfg.placed.push(Placed { port: p.id.into(), mod_id: id.clone(), dest: dest.clone(), sha256: sha, backup: None }),
+                }
+                continue;
+            }
+            // A mod's own settings file it rewrote: leave the player's.
+            if ours.is_some() && dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("ini") || e.eq_ignore_ascii_case("json") || e.eq_ignore_ascii_case("toml")) {
+                continue;
+            }
+        }
+        let mut backup = ours.and_then(|i| cfg.placed[i].backup.clone());
+        if dest.is_file() && ours.is_none() {
+            // Someone else's file: kept, to put back when the mod goes.
+            let b = backups.join(dest.strip_prefix(&t.program_dir).or_else(|_| dest.strip_prefix(&t.mods_dir)).unwrap_or(dest.file_name().map(Path::new).unwrap_or(Path::new("file"))));
+            if let Some(parent) = b.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::copy(dest, &b).map_err(|e| format!("Could not back up {}: {e}", dest.display()))?;
+            backup = Some(b);
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Could not make {}: {e}", parent.display()))?;
+        }
+        fs::copy(src, dest).map_err(|e| format!("Could not copy into {}: {e} (is the game still running?)", dest.display()))?;
+        added += 1;
+        let entry = Placed { port: p.id.into(), mod_id: id.clone(), dest: dest.clone(), sha256: sha, backup };
+        match ours {
+            Some(i) => cfg.placed[i] = entry,
+            None => cfg.placed.push(entry),
+        }
+    }
+
+    // Darner loads mods only with this switch in its settings.
+    if t.family == Darner && !want.is_empty() {
+        let s = config::local_join("darner\\darner-settings.txt");
+        if let Some(parent) = s.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = crate::launch::write_setting(&s, "DARNER_MODS", "1");
+    }
+    if !problems.is_empty() {
+        return Err(problems.join(" "));
+    }
+    let n = wanted(cfg, p.id).len();
+    Ok(match (n, added) {
+        (0, _) => String::new(),
+        (n, 0) => format!("{n} mod(s) ready."),
+        (n, a) => format!("{n} mod(s) ready ({a} file(s) copied)."),
+    })
+}
+
+fn remove_placed(e: &Placed, t: &Target) {
+    let same = install::hash_file(&e.dest).is_ok_and(|h| h == e.sha256);
+    // A file the mod rewrote (its settings) stays for the player.
+    if !same {
+        return;
+    }
+    let _ = fs::remove_file(&e.dest);
+    if let Some(b) = &e.backup
+        && b.is_file()
+    {
+        let _ = fs::copy(b, &e.dest);
+    }
+    // Empty folders the mod brought go too.
+    let mut d = e.dest.parent().map(Path::to_path_buf);
+    while let Some(dir) = d {
+        if dir == t.mods_dir || dir == t.program_dir || !dir.starts_with(&t.mods_dir) {
+            break;
+        }
+        if fs::remove_dir(&dir).is_err() {
+            break;
+        }
+        d = dir.parent().map(Path::to_path_buf);
+    }
+}
+
+/// Takes every file PortHub put into a port out again.
+pub fn clear(cfg: &mut Config, port: &str) {
+    let inst = cfg.installed.get(port).cloned();
+    let t = inst.as_ref().and_then(target);
+    let mut kept = vec![];
+    for e in std::mem::take(&mut cfg.placed) {
+        if e.port != port {
+            kept.push(e);
+            continue;
+        }
+        if let Some(t) = &t {
+            remove_placed(&e, t);
+        } else {
+            let fake = Target {
+                family: Victory,
+                program_dir: e.dest.parent().map(Path::to_path_buf).unwrap_or_default(),
+                mods_dir: e.dest.parent().map(Path::to_path_buf).unwrap_or_default(),
+                shared: false,
+                also: vec![],
+            };
+            remove_placed(&e, &fake);
+        }
+    }
+    cfg.placed = kept;
+}
+
+/// Mod files the port also loads that PortHub did not put there (from an
+/// install by hand): they can load twice or clash.
+pub fn strays(cfg: &Config, t: &Target) -> Vec<PathBuf> {
+    let mut dirs = t.also.clone();
+    if !t.shared {
+        dirs.push(t.mods_dir.clone());
+    }
+    let mut out = vec![];
+    for d in dirs {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_file() && is_loose(&p.to_string_lossy()) && !cfg.placed.iter().any(|x| x.dest == p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Forgets a mod everywhere: unpairs it and deletes its download.
+pub fn forget(cfg: &mut Config, id: &str) -> Vec<String> {
+    let mut touched = vec![];
+    for (port, list) in cfg.pairs.iter_mut() {
+        if list.iter().any(|x| x == id) {
+            list.retain(|x| x != id);
+            touched.push(port.clone());
+        }
+    }
+    if cfg.mods.remove(id).is_some() {
+        let _ = fs::remove_dir_all(store().join(id));
+    }
+    if let Some(i) = cfg.custom_mods.iter().position(|m| m.id == id) {
+        let m = cfg.custom_mods.remove(i);
+        let _ = fs::remove_dir_all(&m.dir);
+    }
+    touched
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn rules_pick_the_right_zip() {
+        let k = get("kerosene").unwrap();
+        assert!(matches("Kerosene-0.10.1-victory-darner.zip", k.variants[0].rules));
+        assert!(!matches("Kerosene-0.10.1-larp.zip", k.variants[0].rules));
+        assert!(matches("Kerosene-0.10.1-larp.zip", k.variants[1].rules));
+        assert!(!matches("Kerosene-0.10.1-victory-darner.zip", k.variants[1].rules));
+        assert!(matches("VISE-Runner-Bundle-1.4.0-windows-x64.zip", get("vise").unwrap().variants[0].rules));
+        assert!(!matches("VISE-Developer-SDK-1.4.0-windows-x64.zip", get("vise").unwrap().variants[0].rules));
+        assert!(matches("modsdk-1.6.0-runtime.zip", get("modsdk").unwrap().variants[0].rules));
+        assert!(!matches("modsdk-1.6.0-sdk.zip", get("modsdk").unwrap().variants[0].rules));
+    }
+
+    #[test]
+    fn every_mod_is_well_formed() {
+        for m in MODS {
+            assert!(!m.variants.is_empty(), "{}", m.id);
+            for r in m.requires {
+                assert!(get(r).is_some(), "{} needs unknown {r}", m.id);
+            }
+            for c in m.conflicts {
+                assert!(get(c).is_some(), "{} conflicts with unknown {c}", m.id);
+            }
+        }
+    }
+
+    #[test]
+    fn pairing_puts_files_in_and_takes_only_ours_out() {
+        let _lock = config::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("porthub-mods-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // SAFETY: tests touching the environment hold ENV_LOCK.
+        unsafe {
+            std::env::set_var("LOCALAPPDATA", root.join("local"));
+            std::env::set_var("HOME", root.join("home"));
+        }
+        let port_dir = root.join("port");
+        fs::create_dir_all(port_dir.join("bin")).unwrap();
+        fs::write(port_dir.join("bin").join("larp.exe"), b"exe").unwrap();
+        // Someone else's loader already there.
+        fs::write(port_dir.join("bin").join("xinput1_4.dll"), b"theirs").unwrap();
+        let mut cfg = Config::default();
+        cfg.installed.insert(
+            "larpcity".into(),
+            Installed { tag: "v1".into(), dir: port_dir.clone(), asset: "x.zip".into(), sha256: String::new(), verified: false, installed_at: 0 },
+        );
+        // A Kerosene download as its larp zip lays it out.
+        let k0 = root.join("k").join("0");
+        let k1 = root.join("k").join("1");
+        fs::create_dir_all(k1.join("mods").join("Kerosene")).unwrap();
+        fs::create_dir_all(k1.join("bin")).unwrap();
+        fs::create_dir_all(&k0).unwrap();
+        fs::write(k1.join("mods").join("Kerosene.asi"), b"menu").unwrap();
+        fs::write(k1.join("mods").join("ViceHook.dll"), b"hook").unwrap();
+        fs::write(k1.join("mods").join("Kerosene").join("banner.png"), b"png").unwrap();
+        fs::write(k1.join("bin").join("xinput1_4.dll"), b"loader").unwrap();
+        fs::write(k1.join("install.bat"), b"rem").unwrap();
+        cfg.mods.insert("kerosene".into(), ModInstalled { tag: "v0.10".into(), dirs: vec![k0, k1], ..Default::default() });
+        // A custom mod from a lone .asi.
+        let src = root.join("Cool.asi");
+        fs::File::create(&src).unwrap().write_all(b"cool").unwrap();
+        let custom = add_custom(&cfg, &src).unwrap();
+        cfg.custom_mods.push(custom.clone());
+
+        let p = crate::catalog::find("larpcity").unwrap();
+        let t = target(cfg.installed.get("larpcity").unwrap()).unwrap();
+        assert_eq!(t.family, Larp);
+        assert_eq!(t.mods_dir, port_dir.join("bin").join("mods"));
+
+        cfg.pairs.insert("larpcity".into(), vec!["kerosene".into(), custom.id.clone()]);
+        apply(&mut cfg, p).unwrap();
+        let mods = port_dir.join("bin").join("mods");
+        assert_eq!(fs::read(mods.join("Kerosene.asi")).unwrap(), b"menu");
+        assert!(mods.join("Kerosene").join("banner.png").is_file());
+        assert!(mods.join("Cool.asi").is_file());
+        assert!(!mods.join("install.bat").exists());
+        assert_eq!(fs::read(port_dir.join("bin").join("xinput1_4.dll")).unwrap(), b"loader");
+        // ViceHook can't be paired beside Kerosene.
+        assert!(blocker(&cfg, "larpcity", "vicehook", &t).is_some());
+
+        // The mod's own settings, written while playing, stay.
+        fs::write(mods.join("Kerosene").join("settings.ini"), b"user=1").unwrap();
+        cfg.pairs.insert("larpcity".into(), vec![]);
+        apply(&mut cfg, p).unwrap();
+        assert!(!mods.join("Kerosene.asi").exists());
+        assert!(!mods.join("Cool.asi").exists());
+        assert!(mods.join("Kerosene").join("settings.ini").is_file());
+        assert!(!mods.join("Kerosene").join("banner.png").exists());
+        // Their loader is back.
+        assert_eq!(fs::read(port_dir.join("bin").join("xinput1_4.dll")).unwrap(), b"theirs");
+        assert!(cfg.placed.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+}

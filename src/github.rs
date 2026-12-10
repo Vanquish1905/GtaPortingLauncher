@@ -51,7 +51,7 @@ pub struct Pick {
 }
 
 /// Whether a release file is a list of checksums.
-fn is_checksums(name: &str) -> bool {
+pub fn is_checksums(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     n.starts_with("sha256sum") || n.ends_with(".sha256") || n == "checksums.txt" || n == "stable.json"
 }
@@ -117,13 +117,16 @@ fn agent_with(roots: ureq::tls::RootCerts) -> ureq::Agent {
 }
 
 pub fn releases(p: &Project) -> Result<Vec<Release>, String> {
-    let url = p.api_releases();
-    let host = p.host_name();
+    releases_at(&p.api_releases(), p.host_name(), p.host == crate::catalog::Host::GitHub)
+}
+
+/// The releases listed at a GitHub or Gitea/Forgejo API address.
+pub fn releases_at(url: &str, host: &str, github: bool) -> Result<Vec<Release>, String> {
     if url.is_empty() {
         return Ok(vec![]);
     }
-    let accept = if p.host == crate::catalog::Host::GitHub { "application/vnd.github+json" } else { "application/json" };
-    let mut resp = get(&url, Some(accept))
+    let accept = if github { "application/vnd.github+json" } else { "application/json" };
+    let mut resp = get(url, Some(accept))
         .map_err(|e| match e {
             ureq::Error::StatusCode(403) | ureq::Error::StatusCode(429) => {
                 format!("{host} refused for now (hourly limit); try again later.")

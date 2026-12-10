@@ -106,6 +106,14 @@ pub struct Config {
     pub program: BTreeMap<String, String>,
     /// Per project: its arguments (`{game_exe}`, `{game_dir}`, `{console}`).
     pub args: BTreeMap<String, String>,
+    /// Mods PortHub has downloaded, by id.
+    pub mods: BTreeMap<String, crate::mods::ModInstalled>,
+    /// Mods the player added from a file.
+    pub custom_mods: Vec<crate::mods::CustomMod>,
+    /// Per port: the mods paired with it.
+    pub pairs: BTreeMap<String, Vec<String>>,
+    /// Every file PortHub put into a port for a mod.
+    pub placed: Vec<crate::mods::Placed>,
 }
 
 impl Default for Config {
@@ -140,6 +148,10 @@ impl Default for Config {
             stats: BTreeMap::new(),
             program: BTreeMap::new(),
             args: BTreeMap::new(),
+            mods: BTreeMap::new(),
+            custom_mods: vec![],
+            pairs: BTreeMap::new(),
+            placed: vec![],
         }
     }
 }

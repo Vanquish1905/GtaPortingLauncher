@@ -46,6 +46,14 @@ The ports PortHub lists are made and published by independent third parties. Por
 A port's author who wants their project removed from PortHub's list can open an issue in this
 repository; it will be removed.
 
+## Third-party mods
+
+The mods and mod menus PortHub lists, and any mod you add yourself, are third-party software by independent authors.
+PortHub does not make, host, review or endorse them; it downloads them from their authors' own release pages and
+copies their files into the port you choose. Use them at your own risk, for offline single-player only: never use
+mods, trainers or menus in any online mode. A mod's author can ask for their mod to be removed from PortHub's list by
+opening an issue.
+
 ## Trademarks
 
 Grand Theft Auto, GTA, GTA VI, Rockstar Games and their logos are trademarks of Take-Two

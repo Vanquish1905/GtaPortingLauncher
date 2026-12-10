@@ -21,7 +21,7 @@ pub struct Progress {
 
 pub type Shared = Arc<Mutex<Progress>>;
 
-fn set(p: &Shared, stage: &str, done: u64, total: u64) {
+pub fn set(p: &Shared, stage: &str, done: u64, total: u64) {
     if let Ok(mut g) = p.lock() {
         g.stage = stage.to_string();
         g.done = done;
@@ -33,22 +33,29 @@ fn set(p: &Shared, stage: &str, done: u64, total: u64) {
 const KEEP_DIRS: &[&str] = &["data", "cache", "saves", "storage", "mods", "dlss", "fsr", "fidelityfx", "streamline", "D3D12", "sdk", "vesper", "logs"];
 const KEEP_FILES: &[&str] = &["controls.ini", "settings.ini", "options.ini", "launcher.ini", "profile.toml", "bcpack-tables.bin", "shadder-config.ini", "jaxe.ini", "launcher.json", "bindings.ini"];
 
-fn safe_name(tag: &str) -> String {
+pub fn safe_name(tag: &str) -> String {
     tag.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect()
 }
 
 pub fn install(p: &Project, pick: &Pick, previous: Option<&Installed>, progress: &Shared) -> Result<Installed, String> {
+    let (part, sha, verified) = fetch(&pick.asset, pick.checksums.as_ref(), progress)?;
+    install_file(p, &part, &pick.tag, &pick.asset.name, sha, verified, previous, progress)
+}
+
+/// Downloads a release file into PortHub's downloads folder, hashing it as
+/// it comes, and checks it against the SHA-256 its host or its release
+/// lists. Gives the file, its hash and whether a published hash matched.
+pub fn fetch(asset: &github::Asset, checksums: Option<&github::Asset>, progress: &Shared) -> Result<(PathBuf, String, bool), String> {
     let downloads = config::home().join("downloads");
     fs::create_dir_all(&downloads).map_err(|e| format!("Could not make {}: {e}", downloads.display()))?;
 
-    // 1. Download, hashing as it comes.
-    let part = downloads.join(format!("{}.part", safe_name(&pick.asset.name)));
-    let mut resp = github::get(&pick.asset.browser_download_url, None).map_err(|e| format!("Download failed: {e}"))?;
+    let part = downloads.join(format!("{}.part", safe_name(&asset.name)));
+    let mut resp = github::get(&asset.browser_download_url, None).map_err(|e| format!("Download failed: {e}"))?;
     let total = resp
         .headers()
         .get("content-length")
         .and_then(|v| v.to_str().ok()?.parse().ok())
-        .unwrap_or(pick.asset.size);
+        .unwrap_or(asset.size);
     let mut reader = resp.body_mut().as_reader();
     let mut out = fs::File::create(&part).map_err(|e| format!("Could not write {}: {e}", part.display()))?;
     let mut hasher = Sha256::new();
@@ -67,17 +74,16 @@ pub fn install(p: &Project, pick: &Pick, previous: Option<&Installed>, progress:
     drop(out);
     let sha = hex::encode(hasher.finalize());
 
-    // 2. Check it against the hash GitHub keeps for the file.
     set(progress, "Checking", done, total);
-    if pick.asset.size != 0 && done != pick.asset.size {
+    if asset.size != 0 && done != asset.size {
         let _ = fs::remove_file(&part);
-        return Err(format!("The download is incomplete ({done} of {} bytes). Try again.", pick.asset.size));
+        return Err(format!("The download is incomplete ({done} of {} bytes). Try again.", asset.size));
     }
     // The hash the host keeps for the file, else the one the release lists.
-    let expected = pick.asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase).or_else(|| {
-        let list = pick.checksums.as_ref()?;
+    let expected = asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase).or_else(|| {
+        let list = checksums?;
         let text = github::get(&list.browser_download_url, None).ok()?.body_mut().read_to_string().ok()?;
-        github::checksum_for(&text, &pick.asset.name)
+        github::checksum_for(&text, &asset.name)
     });
     if let Some(d) = &expected
         && !d.eq_ignore_ascii_case(&sha)
@@ -85,10 +91,7 @@ pub fn install(p: &Project, pick: &Pick, previous: Option<&Installed>, progress:
         let _ = fs::remove_file(&part);
         return Err("The download does not match the SHA-256 its project published. Nothing was installed.".into());
     }
-
-    let tag = pick.tag.clone();
-    let verified = expected.is_some();
-    install_file(p, &part, &tag, &pick.asset.name, sha, verified, previous, progress)
+    Ok((part, sha, expected.is_some()))
 }
 
 /// A project's one-time step after unpacking (MiniXS fetches the Direct3D 12
@@ -170,13 +173,13 @@ pub fn install_local(p: &Project, file: &Path, previous: Option<&Installed>, pro
     install_file(p, &copy, &tag, &name, sha, false, previous, progress)
 }
 
-fn is_game_file(name: &str) -> bool {
+pub fn is_game_file(name: &str) -> bool {
     let n = name.replace('\\', "/").to_ascii_lowercase();
     let base = n.rsplit('/').next().unwrap_or(&n);
     base == crate::game::GAME_EXE || base.ends_with(".rpf")
 }
 
-fn holds_game_files(dir: &Path) -> bool {
+pub fn holds_game_files(dir: &Path) -> bool {
     fn walk(dir: &Path, depth: u32) -> bool {
         let Ok(rd) = fs::read_dir(dir) else { return false };
         for e in rd.flatten() {
@@ -194,7 +197,7 @@ fn holds_game_files(dir: &Path) -> bool {
     walk(dir, 0)
 }
 
-const GAME_FILES: &str = "This file holds game files (game_scarlett_master.exe or .rpf archives). \
+pub const GAME_FILES: &str = "This file holds game files (game_scarlett_master.exe or .rpf archives). \
 PortHub only sets up ports; the game must come from your own legal dump. Nothing was installed.";
 
 /// Unpacks a downloaded or picked file (`part`, consumed) into the port's

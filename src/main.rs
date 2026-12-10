@@ -9,6 +9,7 @@ mod game;
 mod github;
 mod install;
 mod launch;
+mod mods;
 mod saves;
 mod selfupdate;
 mod storage;
@@ -44,6 +45,8 @@ enum Msg {
     Releases(String, Result<Vec<Release>, String>),
     Installed(String, Result<Installed, String>),
     SelfCheck(Result<github::SelfUpdate, String>),
+    ModReleases(String, Result<Vec<Release>, String>),
+    ModInstalled(String, Result<mods::ModInstalled, String>),
     /// A storage task ended: its message, and what changed.
     Done(Result<String, String>, Change),
 }
@@ -59,6 +62,7 @@ enum Change {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Projects,
+    Mods,
     Saves,
     Settings,
 }
@@ -133,6 +137,12 @@ enum Action {
     Zoom(f32),
     AskReset(bool),
     Reset,
+    InstallMod(String),
+    RemoveMod(String),
+    /// Pair (or unpair) a mod with a port.
+    Pair(String, String, bool),
+    AddModFile,
+    RefreshMods,
 }
 
 /// Waiting for a port's zip to land in Downloads.
@@ -188,6 +198,8 @@ struct App {
     /// `--play <id>` from a desktop shortcut, started once the PC is looked at.
     autoplay: Option<String>,
     zoom: f32,
+    mod_rel: HashMap<String, Rel>,
+    mod_jobs: HashMap<String, install::Shared>,
 }
 
 fn main() -> eframe::Result {
@@ -260,6 +272,8 @@ impl App {
             last_refresh: Instant::now(),
             autoplay: None,
             zoom: 1.0,
+            mod_rel: HashMap::new(),
+            mod_jobs: HashMap::new(),
         };
         selfupdate::clean_up();
         let args: Vec<String> = std::env::args().collect();
@@ -281,6 +295,8 @@ impl App {
         app.cfg.installed.retain(|_, i| i.dir.is_dir());
         app.rescan();
         app.refresh(false);
+        // Installed mods are checked for updates at every start.
+        app.refresh_mods(false, true);
         if app.cfg.check_self_on_start {
             app.check_self();
         }
@@ -377,6 +393,96 @@ impl App {
         }
     }
 
+    /// Fetches the mods' release lists (only the installed ones' when `installed_only`).
+    fn refresh_mods(&mut self, force: bool, installed_only: bool) {
+        for def in mods::MODS {
+            if installed_only && !self.cfg.mods.contains_key(def.id) {
+                continue;
+            }
+            let key = format!("mod:{}", def.id);
+            if !force && matches!(self.mod_rel.get(def.id), Some(Rel::Ready(_)) | Some(Rel::Loading)) {
+                continue;
+            }
+            if !force
+                && let Some((at, list)) = self.cache.entries.get(&key)
+                && config::now().saturating_sub(*at) < CACHE_SECS
+            {
+                let list = list.clone();
+                self.mod_rel.insert(def.id.into(), Rel::Ready(list.clone()));
+                self.mod_auto_update(def.id, &list);
+                continue;
+            }
+            self.mod_rel.insert(def.id.into(), Rel::Loading);
+            let (tx, ctx, id) = (self.tx.clone(), self.ctx.clone(), def.id.to_string());
+            std::thread::spawn(move || {
+                let d = mods::get(&id).unwrap();
+                let r = github::releases_at(&d.api_releases(), d.host_name(), d.host == Host::GitHub);
+                let _ = tx.send(Msg::ModReleases(id, r));
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    fn mod_releases(&self, id: &str) -> &[Release] {
+        match self.mod_rel.get(id) {
+            Some(Rel::Ready(l)) | Some(Rel::Failed(_, l)) => l,
+            _ => &[],
+        }
+    }
+
+    /// The newer release of an installed mod, if there is one.
+    fn mod_update(&self, id: &str) -> Option<String> {
+        let inst = self.cfg.mods.get(id)?;
+        let def = mods::get(id)?;
+        let new = mods::newest(def, self.mod_releases(id))?;
+        (new.tag_name != inst.tag).then_some(new.tag_name)
+    }
+
+    fn mod_auto_update(&mut self, id: &str, _list: &[Release]) {
+        if self.cfg.auto_update && self.mod_update(id).is_some() && !self.mod_jobs.contains_key(id) {
+            self.start_mod_install(id);
+        }
+    }
+
+    fn start_mod_install(&mut self, id: &str) {
+        let Some(def) = mods::get(id) else { return };
+        if self.mod_jobs.contains_key(id) {
+            return;
+        }
+        let list = self.mod_releases(id).to_vec();
+        if list.is_empty() {
+            self.say(format!("{}: its releases could not be read yet. Try again in a moment.", def.name), YELLOW);
+            self.refresh_mods(true, false);
+            return;
+        }
+        let progress: install::Shared = Arc::new(Mutex::new(Default::default()));
+        self.mod_jobs.insert(id.into(), progress.clone());
+        let (tx, ctx, id) = (self.tx.clone(), self.ctx.clone(), id.to_string());
+        std::thread::spawn(move || {
+            let r = mods::install(mods::get(&id).unwrap(), &list, &progress);
+            let _ = tx.send(Msg::ModInstalled(id, r));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Brings every port's folder in line with its pairings.
+    fn apply_mods(&mut self, port: &str) -> Result<String, String> {
+        let Some(p) = catalog::find(port) else { return Ok(String::new()) };
+        if self.running.as_ref().is_some_and(|(id, _, _)| id == port) {
+            return Err("The game is running: the mods change when it is next started.".into());
+        }
+        let r = mods::apply(&mut self.cfg, p);
+        self.cfg.save();
+        r
+    }
+
+    fn mod_name(&self, id: &str) -> String {
+        mods::get(id)
+            .map(|d| d.name.to_string())
+            .or_else(|| self.cfg.custom_mods.iter().find(|m| m.id == id).map(|m| m.name.clone()))
+            .unwrap_or_else(|| id.to_string())
+    }
+
     fn poll(&mut self) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
@@ -391,6 +497,37 @@ impl App {
                     self.rel.insert(id, Rel::Failed(e, old));
                 }
                 Msg::SelfCheck(r) => self.self_update = Some(r),
+                Msg::ModReleases(id, Ok(list)) => {
+                    self.cache.entries.insert(format!("mod:{id}"), (config::now(), list.clone()));
+                    self.cache.save();
+                    self.mod_rel.insert(id.clone(), Rel::Ready(list.clone()));
+                    self.mod_auto_update(&id, &list);
+                }
+                Msg::ModReleases(id, Err(e)) => {
+                    let old = self.cache.entries.get(&format!("mod:{id}")).map(|(_, l)| l.clone()).unwrap_or_default();
+                    self.mod_rel.insert(id, Rel::Failed(e, old));
+                }
+                Msg::ModInstalled(id, r) => {
+                    self.mod_jobs.remove(&id);
+                    let name = self.mod_name(&id);
+                    match r {
+                        Ok(i) => {
+                            let tag = i.tag.clone();
+                            self.cfg.mods.insert(id.clone(), i);
+                            self.cfg.save();
+                            // Ports it is paired with get the new files.
+                            let ports: Vec<String> = self.cfg.pairs.keys().filter(|p| mods::wanted(&self.cfg, p).contains(&id)).cloned().collect();
+                            let mut msg = format!("{name} {tag} is ready.");
+                            for port in ports {
+                                if let Err(e) = self.apply_mods(&port) {
+                                    msg = format!("{msg} {e}");
+                                }
+                            }
+                            self.say(msg, GREEN);
+                        }
+                        Err(e) => self.say(format!("{name}: {e}"), RED),
+                    }
+                }
                 Msg::Done(r, change) => {
                     self.busy = None;
                     self.snapshot = None;
@@ -425,8 +562,13 @@ impl App {
                                 self.say(format!("{name}: its cache stays in its own place ({e})."), YELLOW);
                             }
                             self.say(format!("{name} {} is installed.", i.tag), GREEN);
-                            self.cfg.installed.insert(id, i);
+                            self.cfg.installed.insert(id.clone(), i);
                             self.cfg.save();
+                            if self.cfg.pairs.get(&id).is_some_and(|l| !l.is_empty())
+                                && let Err(e) = self.apply_mods(&id)
+                            {
+                                self.say(format!("{name}: {e}"), YELLOW);
+                            }
                         }
                         Err(e) => self.say(format!("{name}: {e}"), RED),
                     }
@@ -680,6 +822,9 @@ impl App {
             Action::View(v) => {
                 self.view = v;
                 self.snapshot = None;
+                if v == View::Mods {
+                    self.refresh_mods(false, false);
+                }
             }
             Action::UpdateSelf => self.update_self(),
             Action::SharedSaves(v) => {
@@ -815,6 +960,46 @@ impl App {
                 self.ctx.set_zoom_factor(self.zoom);
             }
             Action::AskReset(v) => self.confirm_reset = v,
+            Action::InstallMod(id) => self.start_mod_install(&id),
+            Action::RemoveMod(id) => {
+                let name = self.mod_name(&id);
+                let ports = mods::forget(&mut self.cfg, &id);
+                let mut msg = format!("{name} removed.");
+                for port in ports {
+                    if let Err(e) = self.apply_mods(&port) {
+                        msg = format!("{msg} {e}");
+                    }
+                }
+                self.cfg.save();
+                self.say(msg, DIM);
+            }
+            Action::Pair(port, id, on) => {
+                let list = self.cfg.pairs.entry(port.clone()).or_default();
+                list.retain(|x| *x != id);
+                if on {
+                    list.push(id.clone());
+                }
+                let name = self.mod_name(&id);
+                let pname = catalog::find(&port).map_or("", |p| p.name);
+                match self.apply_mods(&port) {
+                    Ok(_) if on => self.say(format!("{name} is paired with {pname}: it loads when you play."), GREEN),
+                    Ok(_) => self.say(format!("{name} is no longer used with {pname}."), DIM),
+                    Err(e) => self.say(e, YELLOW),
+                }
+            }
+            Action::AddModFile => {
+                if let Some(f) = browse_mod_file(&self.cfg.downloads()) {
+                    match mods::add_custom(&self.cfg, &f) {
+                        Ok(m) => {
+                            self.say(format!("{} added. Tick the ports to use it with.", m.name), GREEN);
+                            self.cfg.custom_mods.push(m);
+                            self.cfg.save();
+                        }
+                        Err(e) => self.say(e, RED),
+                    }
+                }
+            }
+            Action::RefreshMods => self.refresh_mods(true, false),
             Action::Reset => {
                 // Settings only: what is installed, the game folder, saves and ports stay.
                 let keep = Config {
@@ -1045,6 +1230,12 @@ impl App {
             }
             self.snapshot = None;
         }
+        // Its paired mods in, the ones no longer paired out.
+        match mods::apply(&mut self.cfg, p) {
+            Ok(n) if !n.is_empty() => note = Some(note.map_or(n.clone(), |x| format!("{x} {n}"))),
+            Ok(_) => {}
+            Err(e) => note = Some(format!("Some mods were not set up: {e}")),
+        }
         let series_s = self.console_for(p) == Console::SeriesS;
         let custom = launch::Custom { program: self.cfg.program.get(id).map(String::as_str), args: self.cfg.args.get(id).map(String::as_str) };
         match launch::plan(p, &inst.dir, &exe, series_s, self.cfg.skip_intro, own_launcher, custom).and_then(|pl| launch::start(&pl)) {
@@ -1071,6 +1262,8 @@ impl App {
     }
 
     fn uninstall(&mut self, id: &str) {
+        // Mod files PortHub put outside the port's folder go too.
+        mods::clear(&mut self.cfg, id);
         let Some(inst) = self.cfg.installed.remove(id) else { return };
         // Saves made inside the package are kept in a backup first.
         let p = catalog::find(id).unwrap();
@@ -1109,6 +1302,16 @@ fn browse_folder(_title: &str) -> Option<PathBuf> {
 #[cfg(windows)]
 fn browse_file(title: &str, start: &std::path::Path) -> Option<PathBuf> {
     rfd::FileDialog::new().set_title(title).set_directory(start).add_filter("Port package", &["zip", "7z", "exe"]).pick_file()
+}
+
+#[cfg(windows)]
+fn browse_mod_file(start: &std::path::Path) -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title("A mod (.zip, .7z, .asi or .dll)").set_directory(start).add_filter("Mod", &["zip", "7z", "asi", "dll"]).pick_file()
+}
+
+#[cfg(not(windows))]
+fn browse_mod_file(_start: &std::path::Path) -> Option<PathBuf> {
+    std::env::var_os("PORTHUB_PICK").map(PathBuf::from)
 }
 
 #[cfg(not(windows))]
@@ -1184,6 +1387,7 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.view {
                     View::Projects => self.detail(ui, &mut actions),
+                    View::Mods => self.mods_view(ui, &mut actions),
                     View::Saves => self.saves_view(ui, &mut actions),
                     View::Settings => self.settings_view(ui, &mut actions),
                 });
@@ -1200,7 +1404,7 @@ impl eframe::App for App {
         for a in actions {
             self.apply(a);
         }
-        if self.running.is_some() || !self.jobs.is_empty() || self.toast.is_some() || self.busy.is_some() || self.self_job.is_some() || self.view == View::Saves || self.watching.is_some() {
+        if self.running.is_some() || !self.jobs.is_empty() || self.toast.is_some() || self.busy.is_some() || self.self_job.is_some() || self.view == View::Saves || self.watching.is_some() || !self.mod_jobs.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
@@ -1429,8 +1633,8 @@ impl App {
         // Tabs.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let w = (ui.available_width() - 12.0) / 3.0;
-            for (v, label) in [(View::Projects, "Ports"), (View::Saves, "Saves"), (View::Settings, "Settings")] {
+            let w = (ui.available_width() - 18.0) / 4.0;
+            for (v, label) in [(View::Projects, "Ports"), (View::Mods, "Mods"), (View::Saves, "Saves"), (View::Settings, "Settings")] {
                 let on = self.view == v;
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
                 let p = ui.painter();
@@ -1817,6 +2021,11 @@ impl App {
             card(CARD).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 self.launch_options(ui, p, inst);
+            });
+            ui.add_space(14.0);
+            card(CARD).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.port_mods(ui, p, inst, actions);
             });
             ui.add_space(14.0);
         }
@@ -2753,5 +2962,234 @@ impl App {
                         ui.label(RichText::new(msg).color(*color));
                     });
             });
+    }
+}
+
+// ---------------------------------------------------------------- mods
+
+const MOD_RULES: &str = "PortHub only lists mods that are open source (code and licence public), are made for offline \
+story mode, install by copying files (no injector, nothing patched in the game), and come from their author's own \
+release page. Downloads are checked against the SHA-256 the release publishes where it publishes one. Mods go into \
+the port's own folder, never into your game folder; any file a mod replaces is backed up and put back when you \
+unpair it. Never use mods or menus online.";
+
+impl App {
+    /// The mods card on a port's page: its pairings at a glance.
+    fn port_mods(&mut self, ui: &mut Ui, p: &Project, inst: &Installed, actions: &mut Vec<Action>) {
+        section(ui, "MODS");
+        let Some(t) = mods::target(inst) else {
+            ui.label(RichText::new("PortHub doesn't know where this port loads mods from, so it can't pair mods with it.").color(DIM));
+            return;
+        };
+        ui.label(RichText::new(format!("Runs on {}. Mods go into {}.", t.family.label(), t.mods_dir.display())).color(DIM).size(12.5));
+        ui.add_space(6.0);
+        let mut ids: Vec<String> = mods::MODS.iter().filter(|d| self.cfg.mods.contains_key(d.id) && d.variant_for(t.family).is_some() && !d.loader).map(|d| d.id.to_string()).collect();
+        ids.extend(self.cfg.custom_mods.iter().map(|m| m.id.clone()));
+        if ids.is_empty() {
+            ui.label(RichText::new("No mods downloaded for it yet.").color(DIM));
+        }
+        let paired = self.cfg.pairs.get(p.id).cloned().unwrap_or_default();
+        for id in ids {
+            let on = paired.contains(&id);
+            let block = if on { None } else { mods::blocker(&self.cfg, p.id, &id, &t) };
+            ui.horizontal(|ui| {
+                let mut v = on;
+                let key = mods::get(&id).map(|d| format!("  ·  opens with {}", d.key)).unwrap_or_default();
+                let resp = ui.add_enabled(block.is_none(), egui::Checkbox::new(&mut v, RichText::new(self.mod_name(&id)).strong()));
+                if resp.changed() {
+                    actions.push(Action::Pair(p.id.into(), id.clone(), v));
+                }
+                match &block {
+                    Some(b) => ui.label(RichText::new(format!("({b})")).color(DIM).size(12.0)),
+                    None => ui.label(RichText::new(key).color(DIM).size(12.0)),
+                };
+            });
+        }
+        let strays = mods::strays(&self.cfg, &t);
+        if !strays.is_empty() {
+            ui.add_space(4.0);
+            let names: Vec<String> = strays.iter().map(|s| s.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).collect();
+            ui.label(
+                RichText::new(format!(
+                    "⚠  This port also loads mods PortHub didn't put there ({}). Two copies of the same menu can clash: remove the extra one by hand.",
+                    names.join(", ")
+                ))
+                .color(YELLOW)
+                .size(12.5),
+            );
+        }
+        ui.add_space(6.0);
+        if ui.button("Browse mods  →").clicked() {
+            actions.push(Action::View(View::Mods));
+        }
+    }
+
+    /// Installed ports a mod could be paired with: (id, name, target).
+    fn mod_ports(&self, families: Option<&[mods::Family]>) -> Vec<(&'static str, &'static str, mods::Target)> {
+        catalog::all()
+            .into_iter()
+            .filter_map(|p| {
+                let t = mods::target(self.cfg.installed.get(p.id)?)?;
+                families.is_none_or(|f| f.contains(&t.family)).then_some((p.id, p.name, t))
+            })
+            .collect()
+    }
+
+    fn pair_boxes(&self, ui: &mut Ui, id: &str, families: Option<&[mods::Family]>, actions: &mut Vec<Action>) {
+        let ports = self.mod_ports(families);
+        if ports.is_empty() {
+            ui.label(RichText::new("Install a port it works with to use it.").color(DIM).size(12.5));
+            return;
+        }
+        ui.label(RichText::new("Use it with:").color(DIM).size(12.5));
+        ui.horizontal_wrapped(|ui| {
+            for (pid, name, t) in ports {
+                let on = self.cfg.pairs.get(pid).is_some_and(|l| l.iter().any(|x| x == id));
+                let block = if on { None } else { mods::blocker(&self.cfg, pid, id, &t) };
+                let mut v = on;
+                let resp = ui.add_enabled(block.is_none(), egui::Checkbox::new(&mut v, name));
+                let resp = match &block {
+                    Some(b) => resp.on_disabled_hover_text(format!("Can't: {b}.")),
+                    None => resp.on_hover_text(format!("Mods folder: {}", t.mods_dir.display())),
+                };
+                if resp.changed() {
+                    actions.push(Action::Pair(pid.into(), id.into(), v));
+                }
+                ui.add_space(6.0);
+            }
+        });
+    }
+
+    fn mods_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        card(CARD).inner_margin(Margin::same(24)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Mods & mod menus").font(heading(28.0)));
+            ui.label(
+                RichText::new(
+                    "Download a mod once, then tick the ports to use it with. PortHub puts it into each port's mods folder \
+                     before the game starts and takes it out again when you untick it. Mods update on their own with \
+                     \"Install updates by themselves\" on.",
+                )
+                .color(TEXT),
+            );
+            ui.add_space(8.0);
+            Frame::NONE.fill(GREEN.gamma_multiply(0.08)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("🛡  How mods are picked").color(GREEN).strong());
+                ui.label(RichText::new(MOD_RULES).color(DIM).size(12.5));
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("⟳  Check for mod updates").clicked() {
+                    actions.push(Action::RefreshMods);
+                }
+                if ui.button("➕  Add a mod from a file…").on_hover_text("A .zip, .7z, .asi or .dll you downloaded yourself").clicked() {
+                    actions.push(Action::AddModFile);
+                }
+            });
+        });
+        ui.add_space(14.0);
+
+        for def in mods::MODS {
+            let inst = self.cfg.mods.get(def.id).cloned();
+            let job = self.mod_jobs.get(def.id).map(|j| j.lock().map(|g| g.clone()).unwrap_or_default());
+            let update = self.mod_update(def.id);
+            let rel = self.mod_rel.get(def.id);
+            card(CARD).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(def.name).font(heading(22.0)));
+                    pill(ui, def.license, TEAL);
+                    pill(ui, "Open source", GREEN);
+                    pill(ui, "Story mode only", ORANGE);
+                    if def.loader {
+                        pill(ui, "Loader", DIM);
+                    }
+                    if let Some(i) = &inst {
+                        pill(ui, &format!("Installed {}", short(&i.tag)), GREEN);
+                        if i.verified {
+                            pill(ui, "SHA-256 checked", GREEN);
+                        }
+                    }
+                });
+                ui.label(RichText::new(def.tagline).color(TEXT).strong());
+                ui.label(RichText::new(def.about).color(DIM).size(12.5));
+                ui.add_space(4.0);
+                let works: Vec<&str> = def.families().iter().map(|f| f.label()).collect();
+                ui.label(RichText::new(format!("Works with: {}", works.join(", "))).color(DIM).size(12.5));
+                ui.label(RichText::new(format!("In game: {}", def.key)).color(DIM).size(12.5));
+                if !def.requires.is_empty() {
+                    let names: Vec<String> = def.requires.iter().map(|r| self.mod_name(r)).collect();
+                    ui.label(RichText::new(format!("Needs {} (installed and paired along with it).", names.join(", "))).color(DIM).size(12.5));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if let Some(j) = &job {
+                        ui.spinner();
+                        let pct = if j.total > 0 { format!(" {} %", j.done * 100 / j.total) } else { String::new() };
+                        ui.label(RichText::new(format!("{}{pct}", if j.stage.is_empty() { "Starting" } else { &j.stage })).color(ORANGE));
+                    } else if inst.is_none() {
+                        let missing: Vec<&str> = def.requires.iter().copied().filter(|r| !self.cfg.mods.contains_key(*r)).collect();
+                        if ui.add(egui::Button::new(RichText::new("⬇  Download").color(Color32::WHITE).strong()).fill(PINK)).clicked() {
+                            for r in missing {
+                                actions.push(Action::InstallMod(r.into()));
+                            }
+                            actions.push(Action::InstallMod(def.id.into()));
+                        }
+                    } else {
+                        if let Some(tag) = &update
+                            && ui.add(egui::Button::new(RichText::new(format!("⬆  Update to {}", short(tag))).color(Color32::WHITE).strong()).fill(PINK)).clicked()
+                        {
+                            actions.push(Action::InstallMod(def.id.into()));
+                        }
+                        if ui.button("🗑  Remove").on_hover_text("Unpairs it everywhere and deletes PortHub's copy").clicked() {
+                            actions.push(Action::RemoveMod(def.id.into()));
+                        }
+                    }
+                    match rel {
+                        Some(Rel::Loading) => {
+                            ui.label(RichText::new("checking…").color(DIM).size(12.0));
+                        }
+                        Some(Rel::Failed(e, _)) => {
+                            ui.label(RichText::new(e).color(YELLOW).size(12.0));
+                        }
+                        _ => {}
+                    }
+                    ui.hyperlink_to(RichText::new("Source & releases").size(12.5), def.url());
+                });
+                if inst.is_some() && !def.loader {
+                    ui.add_space(6.0);
+                    self.pair_boxes(ui, def.id, Some(def.variants.iter().flat_map(|v| v.families.iter().copied()).collect::<Vec<_>>().as_slice()), actions);
+                }
+            });
+            ui.add_space(12.0);
+        }
+
+        card(CARD).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section(ui, "YOUR OWN MODS");
+            ui.label(
+                RichText::new(
+                    "Mods you downloaded yourself (.zip, .7z, .asi or .dll). PortHub copies the .asi/.dll and everything beside it into the \
+                     ports you tick. Only add files from people you trust: they run with the game.",
+                )
+                .color(DIM)
+                .size(12.5),
+            );
+            ui.add_space(6.0);
+            for m in self.cfg.custom_mods.clone() {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&m.name).strong());
+                    if ui.small_button("Remove").clicked() {
+                        actions.push(Action::RemoveMod(m.id.clone()));
+                    }
+                });
+                self.pair_boxes(ui, &m.id, None, actions);
+            }
+            if ui.button("➕  Add a mod from a file…").clicked() {
+                actions.push(Action::AddModFile);
+            }
+        });
     }
 }
