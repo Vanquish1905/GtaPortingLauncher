@@ -68,7 +68,10 @@ pub struct Config {
     pub prereleases: BTreeMap<String, bool>,
     pub console: BTreeMap<String, Console>,
     pub selected: String,
-    /// Install updates on their own when PortHub starts.
+    /// Install updates on their own when PortHub starts (off unless the
+    /// player turns it on; stored under a new name so the old default of
+    /// "on" is not carried over).
+    #[serde(rename = "auto_install_updates")]
     pub auto_update: bool,
     pub skip_intro: bool,
     pub minimize_on_play: bool,
@@ -125,7 +128,7 @@ impl Default for Config {
             prereleases: BTreeMap::new(),
             console: BTreeMap::new(),
             selected: String::new(),
-            auto_update: true,
+            auto_update: false,
             skip_intro: true,
             minimize_on_play: true,
             ports_root: None,

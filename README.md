@@ -10,8 +10,11 @@ version of GTA VI on a PC. It is one `.exe` with nothing to install. It:
 
 - **sets each project up**: downloads it from the project's own GitHub Releases page, checks the
   file against the SHA-256 GitHub or the project publishes and unpacks it into `%LOCALAPPDATA%\PortHub\ports`;
-- **keeps each project up to date by itself**: at every start it looks for new releases and
-  installs them. Saves, settings and the shader cache come along; nothing is needed from you;
+- **keeps each project up to date**: at every start it looks for new releases and offers them
+  with one **Update** button (turn on **Install port and mod updates by themselves** in Settings
+  to have them installed with no click). Saves, settings and the shader cache come along.
+  git.leonida.now, which some antivirus programs wrongly flag, is only contacted when you press
+  **Update ports**;
 - **checks whether your PC can run each one**: graphics card, video memory, mesh shaders,
   RAM, RAM + page file, AVX2, Windows build and free disk space, marked ✔ / ⚠ / ✖, and picks
   the best project for your PC (ranked by how well each runs on NVIDIA or AMD cards, as players
@@ -91,7 +94,7 @@ The **Mods** tab lists a few mods and menus that PortHub can download and set up
 tick the ports to use it with ("pairing"). Before a paired port starts, PortHub copies the mod into the folder that port
 loads mods from (for most ports, a `mods` folder beside its own program, so every port has its own set). When you
 untick it, PortHub takes out only the files it put there, puts back any file the mod had replaced, and leaves the mod's
-own settings. Mods update by themselves, like the ports.
+own settings. Mod updates are offered like port updates (installed by themselves only if you turn that on).
 
 A mod is only listed if it is open source (code and licence public), is made for offline story mode, installs by
 copying files (no injector, no patched game files) and is published on its author's own release page:

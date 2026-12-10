@@ -294,7 +294,7 @@ impl App {
         // Forget installs whose folder was removed by hand.
         app.cfg.installed.retain(|_, i| i.dir.is_dir());
         app.rescan();
-        app.refresh(false);
+        app.refresh(false, false);
         // Installed mods are checked for updates at every start.
         app.refresh_mods(false, true);
         if app.cfg.check_self_on_start {
@@ -373,8 +373,16 @@ impl App {
         });
     }
 
-    fn refresh(&mut self, force: bool) {
+    /// Looks for new releases. `asked`: the player pressed a check button
+    /// (only then are on-demand hosts contacted).
+    fn refresh(&mut self, force: bool, asked: bool) {
         for p in catalog::all().into_iter().filter(|p| p.launch != Launch::LinuxOnly) {
+            if p.on_demand() && !asked {
+                let old = self.cache.entries.get(p.id).map(|(_, l)| l.clone()).unwrap_or_default();
+                let note = format!("Not checked on its own: press \"Update ports\" to look on {}.", p.host_name());
+                self.rel.insert(p.id.into(), if old.is_empty() { Rel::Failed(note, old) } else { Rel::Ready(old) });
+                continue;
+            }
             if !force
                 && let Some((at, list)) = self.cache.entries.get(p.id)
                 && config::now().saturating_sub(*at) < CACHE_SECS
@@ -617,7 +625,7 @@ impl App {
             && self.jobs.is_empty()
         {
             self.last_refresh = Instant::now();
-            self.refresh(true);
+            self.refresh(true, false);
         }
         self.watch_downloads();
         // A desktop shortcut's project starts once PortHub knows this PC.
@@ -784,7 +792,7 @@ impl App {
             Action::AskUninstall(id) => self.confirm_uninstall = Some(id),
             Action::Uninstall(id) => self.uninstall(&id),
             Action::Refresh => {
-                self.refresh(true);
+                self.refresh(true, true);
                 self.say("Checking every project for new releases…", DIM);
             }
             Action::SetGameDir(d) => {
@@ -948,7 +956,7 @@ impl App {
                 Err(e) => self.say(e, RED),
             },
             Action::CheckNow => {
-                self.refresh(true);
+                self.refresh(true, true);
                 self.check_self();
                 self.last_refresh = Instant::now();
                 self.say("Checking every project and PortHub itself…", DIM);
@@ -2621,7 +2629,7 @@ impl App {
                 card(CARD).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     section(ui, "UPDATES");
-                    changed |= ui.checkbox(&mut self.cfg.auto_update, "Install port updates by themselves").changed();
+                    changed |= ui.checkbox(&mut self.cfg.auto_update, "Install port and mod updates by themselves").changed();
                     ui.horizontal(|ui| {
                         ui.label("Look for updates while open");
                         let label = |h: u32| if h == 0 { "Only at start".to_string() } else if h == 1 { "Every hour".to_string() } else { format!("Every {h} hours") };
@@ -3067,8 +3075,8 @@ impl App {
             ui.label(
                 RichText::new(
                     "Download a mod once, then tick the ports to use it with. PortHub puts it into each port's mods folder \
-                     before the game starts and takes it out again when you untick it. Mods update on their own with \
-                     \"Install updates by themselves\" on.",
+                     before the game starts and takes it out again when you untick it. Updates are offered here; they install by \
+                     themselves only with \"Install port and mod updates by themselves\" on in Settings.",
                 )
                 .color(TEXT),
             );

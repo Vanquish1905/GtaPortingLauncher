@@ -6,6 +6,9 @@
 
 use crate::sys::{GpuVendor, SystemInfo};
 
+/// See [`Project::on_demand`].
+pub const ON_DEMAND_HOSTS: &[&str] = &["git.leonida.now"];
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Launch {
     /// `<program> play "<game exe>" [--series-s]` (Darner, MiniXS)
@@ -153,6 +156,11 @@ impl Project {
             Host::Gitea(h) => format!("https://{h}/api/v1/repos/{}/{}/releases?limit=20", self.owner, self.repo),
             Host::Manual(_) => String::new(),
         }
+    }
+    /// Hosts some antivirus programs wrongly flag: contacted only when the
+    /// player presses a check button, never in the background.
+    pub fn on_demand(&self) -> bool {
+        matches!(self.host, Host::Gitea(h) if ON_DEMAND_HOSTS.contains(&h))
     }
     pub fn host_name(&self) -> &'static str {
         match self.host {
