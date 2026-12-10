@@ -604,10 +604,15 @@ pub fn files(cfg: &Config, id: &str, t: &Target) -> Result<Vec<(PathBuf, PathBuf
     Ok(out)
 }
 
-/// The mods to put into a port: those paired with it, and what they need.
-pub fn wanted(cfg: &Config, port: &str) -> Vec<String> {
+/// A mod is switched on (not disabled in the Mods page).
+pub fn enabled(cfg: &Config, id: &str) -> bool {
+    !cfg.disabled_mods.iter().any(|x| x == id)
+}
+
+/// The mods to put in for a list: the switched-on ones and what they need.
+pub fn expand(cfg: &Config, list: &[String]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
-    for id in cfg.pairs.get(port).into_iter().flatten() {
+    for id in list.iter().filter(|i| enabled(cfg, i)) {
         for need in get(id).map(|d| d.requires).unwrap_or(&[]) {
             if !out.iter().any(|x| x == need) {
                 out.push(need.to_string());
@@ -620,14 +625,24 @@ pub fn wanted(cfg: &Config, port: &str) -> Vec<String> {
     out
 }
 
+/// The mods to put into a port: those paired with it, and what they need.
+pub fn wanted(cfg: &Config, port: &str) -> Vec<String> {
+    expand(cfg, cfg.pairs.get(port).map(Vec::as_slice).unwrap_or(&[]))
+}
+
 /// Why a mod cannot be paired with a port, if it cannot.
 pub fn blocker(cfg: &Config, port: &str, id: &str, t: &Target) -> Option<String> {
+    blocker_in(cfg, cfg.pairs.get(port).map(Vec::as_slice).unwrap_or(&[]), id, t)
+}
+
+/// Why a mod cannot join a list of mods (a port's or a profile's).
+pub fn blocker_in(cfg: &Config, list: &[String], id: &str, t: &Target) -> Option<String> {
     let name = |i: &str| get(i).map(|d| d.name.to_string()).or_else(|| cfg.custom_mods.iter().find(|m| m.id == i).map(|m| m.name.clone())).unwrap_or_else(|| i.to_string());
     if let Some(def) = get(id) {
         if def.variant_for(t.family).is_none() {
             return Some(format!("not made for {}", t.family.label()));
         }
-        for other in cfg.pairs.get(port).into_iter().flatten() {
+        for other in list.iter().filter(|o| enabled(cfg, o)) {
             if def.conflicts.contains(&other.as_str()) || get(other).is_some_and(|o| o.conflicts.contains(&id)) {
                 return Some(format!("can't run beside {}", name(other)));
             }
@@ -635,7 +650,7 @@ pub fn blocker(cfg: &Config, port: &str, id: &str, t: &Target) -> Option<String>
     }
     // Two mods writing the same file can't both be used.
     let mine: Vec<PathBuf> = files(cfg, id, t).ok()?.into_iter().map(|(_, d)| d).collect();
-    for other in wanted(cfg, port).iter().filter(|o| *o != id && !get(id).is_some_and(|d| d.requires.contains(&o.as_str()))) {
+    for other in expand(cfg, list).iter().filter(|o| *o != id && !get(id).is_some_and(|d| d.requires.contains(&o.as_str()))) {
         if let Ok(theirs) = files(cfg, other, t)
             && theirs.iter().any(|(_, d)| mine.contains(d) && !d.to_string_lossy().to_ascii_lowercase().ends_with(".ini"))
         {
@@ -649,14 +664,22 @@ pub fn blocker(cfg: &Config, port: &str, id: &str, t: &Target) -> Option<String>
 /// PortHub put there that are no longer paired. Gives a short report.
 pub fn apply(cfg: &mut Config, p: &Project) -> Result<String, String> {
     let Some(inst) = cfg.installed.get(p.id).cloned() else { return Ok(String::new()) };
-    let Some(t) = target(&inst) else {
-        clear(cfg, p.id);
+    let list = wanted(cfg, p.id);
+    apply_to(cfg, p.id, &inst, &list)
+}
+
+/// Puts these mods (already expanded) into an install, recorded under
+/// `key` (a port's id, or `port@tag` for a version a profile keeps), and
+/// takes out the ones PortHub put there before that are not in the list.
+pub fn apply_to(cfg: &mut Config, key: &str, inst: &Installed, list: &[String]) -> Result<String, String> {
+    let Some(t) = target(inst) else {
+        clear(cfg, key);
         return Ok(String::new());
     };
     let mut want: Vec<(String, PathBuf, PathBuf)> = vec![];
     let mut problems = vec![];
-    for id in wanted(cfg, p.id) {
-        match files(cfg, &id, &t) {
+    for id in list {
+        match files(cfg, id, &t) {
             Ok(list) => {
                 for (s, d) in list {
                     if !want.iter().any(|(_, _, x)| *x == d) {
@@ -671,7 +694,7 @@ pub fn apply(cfg: &mut Config, p: &Project) -> Result<String, String> {
     // 1. Take out what is no longer wanted (and forget files that are gone).
     let mut kept = vec![];
     for e in std::mem::take(&mut cfg.placed) {
-        let here = e.port == p.id || (t.shared && e.dest.starts_with(&t.mods_dir));
+        let here = e.port == key || (t.shared && e.dest.starts_with(&t.mods_dir));
         if !here {
             kept.push(e);
             continue;
@@ -689,7 +712,7 @@ pub fn apply(cfg: &mut Config, p: &Project) -> Result<String, String> {
 
     // 2. Put in what is wanted.
     let mut added = 0;
-    let backups = config::home().join("mod-backups").join(p.id).join(config::now().to_string());
+    let backups = config::home().join("mod-backups").join(key.replace('@', "-")).join(config::now().to_string());
     for (id, src, dest) in &want {
         let sha = install::hash_file(src)?;
         let ours = cfg.placed.iter().position(|e| e.dest == *dest);
@@ -700,9 +723,9 @@ pub fn apply(cfg: &mut Config, p: &Project) -> Result<String, String> {
                     Some(i) => {
                         cfg.placed[i].sha256 = sha;
                         cfg.placed[i].mod_id = id.clone();
-                        cfg.placed[i].port = p.id.to_string();
+                        cfg.placed[i].port = key.to_string();
                     }
-                    None => cfg.placed.push(Placed { port: p.id.into(), mod_id: id.clone(), dest: dest.clone(), sha256: sha, backup: None }),
+                    None => cfg.placed.push(Placed { port: key.into(), mod_id: id.clone(), dest: dest.clone(), sha256: sha, backup: None }),
                 }
                 continue;
             }
@@ -726,7 +749,7 @@ pub fn apply(cfg: &mut Config, p: &Project) -> Result<String, String> {
         }
         fs::copy(src, dest).map_err(|e| format!("Could not copy into {}: {e} (is the game still running?)", dest.display()))?;
         added += 1;
-        let entry = Placed { port: p.id.into(), mod_id: id.clone(), dest: dest.clone(), sha256: sha, backup };
+        let entry = Placed { port: key.into(), mod_id: id.clone(), dest: dest.clone(), sha256: sha, backup };
         match ours {
             Some(i) => cfg.placed[i] = entry,
             None => cfg.placed.push(entry),
@@ -744,7 +767,7 @@ pub fn apply(cfg: &mut Config, p: &Project) -> Result<String, String> {
     if !problems.is_empty() {
         return Err(problems.join(" "));
     }
-    let n = wanted(cfg, p.id).len();
+    let n = list.len();
     Ok(match (n, added) {
         (0, _) => String::new(),
         (n, 0) => format!("{n} mod(s) ready."),
@@ -779,7 +802,7 @@ fn remove_placed(e: &Placed, t: &Target) {
 
 /// Takes every file PortHub put into a port out again.
 pub fn clear(cfg: &mut Config, port: &str) {
-    let inst = cfg.installed.get(port).cloned();
+    let inst = cfg.installed.get(port).or_else(|| cfg.kept.get(port)).cloned();
     let t = inst.as_ref().and_then(target);
     let mut kept = vec![];
     for e in std::mem::take(&mut cfg.placed) {

@@ -117,6 +117,11 @@ pub struct Config {
     pub pairs: BTreeMap<String, Vec<String>>,
     /// Every file PortHub put into a port for a mod.
     pub placed: Vec<crate::mods::Placed>,
+    /// Mods switched off everywhere (kept, and kept paired).
+    pub disabled_mods: Vec<String>,
+    pub profiles: Vec<crate::profiles::Profile>,
+    /// Older versions of ports kept for profiles, by `port@tag`.
+    pub kept: BTreeMap<String, Installed>,
 }
 
 impl Default for Config {
@@ -155,6 +160,9 @@ impl Default for Config {
             custom_mods: vec![],
             pairs: BTreeMap::new(),
             placed: vec![],
+            disabled_mods: vec![],
+            profiles: vec![],
+            kept: BTreeMap::new(),
         }
     }
 }

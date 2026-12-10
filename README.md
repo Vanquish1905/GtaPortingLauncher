@@ -90,8 +90,9 @@ their project taken off the list can open an issue.
 
 ## Mods and mod menus
 
-The **Mods** tab lists a few mods and menus that PortHub can download and set up for you. Download a mod once, then
-tick the ports to use it with ("pairing"). Before a paired port starts, PortHub copies the mod into the folder that port
+The **Mods** tab lists a few mods and menus that PortHub can download and set up for you. Download a mod once, switch
+it on, then tick the ports and profiles to use it with. Switching a mod off keeps it and its ports, but it loads nowhere
+until you switch it back on. Before a paired port starts, PortHub copies the mod into the folder that port
 loads mods from (for most ports, a `mods` folder beside its own program, so every port has its own set). When you
 untick it, PortHub takes out only the files it put there, puts back any file the mod had replaced, and leaves the mod's
 own settings. Mod updates are offered like port updates (installed by themselves only if you turn that on).
@@ -111,6 +112,21 @@ Kerosene ships ViceHook itself, so PortHub won't pair both with one port, and it
 the same file. You can also add a mod you downloaded yourself (`.zip`, `.7z`, `.asi` or `.dll`) with **Add a mod from
 a file**. Nothing is ever put into your game folder. Mods are made by other people: PortHub does not check what they do
 in game. Never use mods or menus online.
+
+## Profiles
+
+A **profile** is a port at the version you choose, with a save and mods of its own, started with one click from the
+**Profiles** tab or the port's page. Keep a clean setup and a modded one side by side, or an older version a mod
+needs:
+
+- **Version**: *Newest* follows the port's updates; a fixed version is downloaded beside the newest one on first play
+  and never updated. When the port updates, a version a profile still plays is kept; versions no profile uses are
+  deleted.
+- **Save**: *Own save* starts fresh and only that profile plays it (the **Saves** page can copy the shared save into
+  it, or make it the shared save; each copy is backed up first); *Shared save* uses the one save every port shares;
+  *Port's own save* leaves the port's save alone.
+- **Mods**: the mods it plays with, separate from the ones ticked for the port itself. Before the game starts,
+  PortHub puts exactly that set into the port.
 
 ## Getting it
 

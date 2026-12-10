@@ -212,38 +212,65 @@ fn set_meta(cfg: &Config, from: &str) {
 
 /// Puts `src`'s save into the library (backing the library up first).
 pub fn into_library(cfg: &Config, src: &Path, from: &str) -> Result<(), String> {
-    let lib = library(cfg);
-    if fingerprint(src).is_some() && fingerprint(src) == fingerprint(&lib) {
-        return Ok(());
+    if into_slot(cfg, &library(cfg), src, from, "the library")? {
+        set_meta(cfg, from);
     }
-    backup(cfg, &lib, &format!("library before {from}")).map_err(|e| format!("Could not back up the library: {e}"))?;
-    copy_save(src, &lib).map_err(|e| format!("Could not copy the save into the library: {e}"))?;
-    set_meta(cfg, from);
     Ok(())
 }
 
 /// Puts the library's save into `dst` (backing `dst` up first).
 pub fn from_library(cfg: &Config, dst: &Path, to_name: &str) -> Result<(), String> {
-    let lib = library(cfg);
-    if !info(&lib).exists() {
-        return Err("The save library is empty.".into());
+    from_slot(cfg, &library(cfg), dst, to_name, "The save library")
+}
+
+/// Puts `src`'s save into a save slot (the library or a profile's own),
+/// backing the slot up first. Gives whether anything changed.
+pub fn into_slot(cfg: &Config, slot: &Path, src: &Path, from: &str, slot_name: &str) -> Result<bool, String> {
+    if fingerprint(src).is_some() && fingerprint(src) == fingerprint(slot) {
+        return Ok(false);
     }
-    if fingerprint(&lib) == fingerprint(dst) {
+    backup(cfg, slot, &format!("{slot_name} before {from}")).map_err(|e| format!("Could not back up {slot_name}: {e}"))?;
+    copy_save(src, slot).map_err(|e| format!("Could not copy the save into {slot_name}: {e}"))?;
+    Ok(true)
+}
+
+/// Puts a save slot's save into `dst` (backing `dst` up first).
+pub fn from_slot(cfg: &Config, slot: &Path, dst: &Path, to_name: &str, slot_name: &str) -> Result<(), String> {
+    if !info(slot).exists() {
+        return Err(format!("{slot_name} is empty."));
+    }
+    if fingerprint(slot) == fingerprint(dst) {
         return Ok(());
     }
-    backup(cfg, dst, &format!("{to_name} before the library's save")).map_err(|e| format!("Could not back up {to_name}'s save: {e}"))?;
-    copy_save(&lib, dst).map_err(|e| format!("Could not copy the save into {to_name}: {e}"))
+    backup(cfg, dst, &format!("{to_name} before {slot_name}'s save")).map_err(|e| format!("Could not back up {to_name}'s save: {e}"))?;
+    copy_save(slot, dst).map_err(|e| format!("Could not copy the save into {to_name}: {e}"))
 }
 
 /// Before a start: the library's save goes into the project. With an empty
 /// library, the project's own save becomes the library's.
 pub fn before_start(cfg: &Config, p: &Project, inst: &Installed) -> Result<Option<String>, String> {
+    before_start_in(cfg, p, inst, None)
+}
+
+/// The same with a profile's own save slot (`Some((slot, profile name))`).
+pub fn before_start_in(cfg: &Config, p: &Project, inst: &Installed, profile: Option<(&Path, &str)>) -> Result<Option<String>, String> {
     let Some(dir) = save_dir(p, Some(inst)) else { return Ok(None) };
-    let lib = library(cfg);
+    let (lib, slot_name) = match profile {
+        Some((slot, name)) => (slot.to_path_buf(), format!("{name}'s save")),
+        None => (library(cfg), "Your shared save".to_string()),
+    };
     if info(&lib).exists() {
         if fingerprint(&lib) != fingerprint(&dir) {
-            from_library(cfg, &dir, p.name)?;
-            return Ok(Some(format!("Your shared save was put into {} (its old save is in Backups).", p.name)));
+            from_slot(cfg, &lib, &dir, p.name, &slot_name)?;
+            return Ok(Some(format!("{slot_name} was put into {} (its old save is in Backups).", p.name)));
+        }
+    } else if profile.is_some() {
+        // A new profile starts from a clean save: the port's is set aside.
+        if info(&dir).exists() {
+            backup(cfg, &dir, &format!("{} before a new profile", p.name)).map_err(|e| e.to_string())?;
+            let _ = fs::remove_dir_all(dir.join("saves"));
+            let _ = fs::remove_dir_all(dir.join("storage"));
+            return Ok(Some(format!("{slot_name} is new: the game starts without a save ({}'s old one is in Backups).", p.name)));
         }
     } else if info(&dir).exists() {
         into_library(cfg, &dir, p.name)?;
@@ -254,12 +281,34 @@ pub fn before_start(cfg: &Config, p: &Project, inst: &Installed) -> Result<Optio
 
 /// After the game closed: the project's save goes back to the library.
 pub fn after_exit(cfg: &Config, p: &Project, inst: &Installed) -> Result<bool, String> {
+    after_exit_in(cfg, p, inst, None)
+}
+
+pub fn after_exit_in(cfg: &Config, p: &Project, inst: &Installed, profile: Option<(&Path, &str)>) -> Result<bool, String> {
     let Some(dir) = save_dir(p, Some(inst)) else { return Ok(false) };
-    if !info(&dir).exists() || fingerprint(&dir) == fingerprint(&library(cfg)) {
-        return Ok(false);
+    match profile {
+        Some((slot, name)) => {
+            if !info(&dir).exists() {
+                return Ok(false);
+            }
+            let changed = into_slot(cfg, slot, &dir, p.name, &format!("{name}'s save"))?;
+            // With no shared save yet, the port must not keep the profile's
+            // save, or it would become the shared one at the next start.
+            if !info(&library(cfg)).exists() && fingerprint(&dir) == fingerprint(slot) {
+                for part in PARTS {
+                    let _ = fs::remove_dir_all(dir.join(part));
+                }
+            }
+            Ok(changed)
+        }
+        None => {
+            if !info(&dir).exists() || fingerprint(&dir) == fingerprint(&library(cfg)) {
+                return Ok(false);
+            }
+            into_library(cfg, &dir, p.name)?;
+            Ok(true)
+        }
     }
-    into_library(cfg, &dir, p.name)?;
-    Ok(true)
 }
 
 /// Finds a save under a folder someone picked: the `7952987A` folder, its

@@ -37,9 +37,11 @@ pub fn safe_name(tag: &str) -> String {
     tag.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect()
 }
 
-pub fn install(p: &Project, pick: &Pick, previous: Option<&Installed>, progress: &Shared) -> Result<Installed, String> {
+/// `keep_old`: a profile still plays the version before, so it is left in
+/// place (the player's things are copied over, not moved).
+pub fn install(p: &Project, pick: &Pick, previous: Option<&Installed>, keep_old: bool, progress: &Shared) -> Result<Installed, String> {
     let (part, sha, verified) = fetch(&pick.asset, pick.checksums.as_ref(), progress)?;
-    install_file(p, &part, &pick.tag, &pick.asset.name, sha, verified, previous, progress)
+    install_file(p, &part, &pick.tag, &pick.asset.name, sha, verified, previous, keep_old, progress)
 }
 
 /// Downloads a release file into PortHub's downloads folder, hashing it as
@@ -151,7 +153,7 @@ pub fn tag_from_file(path: &Path) -> String {
 
 /// Sets up a port from a file the player picked or downloaded by hand. The
 /// file itself is left alone (copied, not moved).
-pub fn install_local(p: &Project, file: &Path, previous: Option<&Installed>, progress: &Shared) -> Result<Installed, String> {
+pub fn install_local(p: &Project, file: &Path, previous: Option<&Installed>, keep_old: bool, progress: &Shared) -> Result<Installed, String> {
     set(progress, "Reading the file", 0, 1);
     let name = file.file_name().and_then(|n| n.to_str()).ok_or("That file has no usable name.")?.to_string();
     if !crate::catalog::is_package(&name) {
@@ -170,7 +172,7 @@ pub fn install_local(p: &Project, file: &Path, previous: Option<&Installed>, pro
     {
         tag = format!("{tag}-{}", &sha[..8]);
     }
-    install_file(p, &copy, &tag, &name, sha, false, previous, progress)
+    install_file(p, &copy, &tag, &name, sha, false, previous, keep_old, progress)
 }
 
 pub fn is_game_file(name: &str) -> bool {
@@ -211,6 +213,7 @@ pub fn install_file(
     sha: String,
     verified: bool,
     previous: Option<&Installed>,
+    keep_old: bool,
     progress: &Shared,
 ) -> Result<Installed, String> {
     let ports = config::ports_dir().join(p.id);
@@ -287,7 +290,13 @@ pub fn install_file(
                 // The release's own dlss/fsr folders win over old ones.
                 // A junction (a cache moved elsewhere) moves as the link itself.
                 if (o.is_dir() || is_link(&o)) && !(matches!(*d, "dlss" | "fsr" | "D3D12" | "sdk") && n.is_dir()) {
-                    merge_move(&o, &n);
+                    if keep_old {
+                        if o.is_dir() && !is_link(&o) {
+                            let _ = copy_tree(&o, &n);
+                        }
+                    } else {
+                        merge_move(&o, &n);
+                    }
                 }
             }
         }
@@ -299,7 +308,9 @@ pub fn install_file(
                 let _ = fs::copy(&o, new_root.join(f));
             }
         }
-        let _ = fs::remove_dir_all(&prev.dir);
+        if !keep_old {
+            let _ = fs::remove_dir_all(&prev.dir);
+        }
     }
 
     Ok(Installed { tag: tag.to_string(), dir: dest, asset: asset_name.to_string(), sha256: sha, verified, installed_at: config::now() })
@@ -424,7 +435,7 @@ mod tests {
 
         let v1 = dl.join("GimmzyPort-v1.zip");
         zip_with(&v1, &[("GimmzyPort/GimmzyLauncher.exe", b"MZ1"), ("GimmzyPort/readme.txt", b"hi")]);
-        let first = install_local(p, &v1, None, &progress).expect("first");
+        let first = install_local(p, &v1, None, false, &progress).expect("first");
         assert_eq!(first.tag, "GimmzyPort-v1");
         assert!(v1.is_file(), "the player's zip is left alone");
         assert_eq!(crate::launch::executables(&first.dir).len(), 1);
@@ -434,20 +445,29 @@ mod tests {
 
         let v2 = dl.join("GimmzyPort-v2.zip");
         zip_with(&v2, &[("GimmzyPort/GimmzyLauncher.exe", b"MZ2")]);
-        let second = install_local(p, &v2, Some(&first), &progress).expect("update");
+        let second = install_local(p, &v2, Some(&first), false, &progress).expect("update");
         let root2 = package_root(&second.dir, p).unwrap_or(second.dir.clone());
         assert_eq!(fs::read(root2.join("data/7952987A/saves/slot0")).unwrap(), b"save");
         assert!(!first.dir.exists());
 
+        // A profile keeps v2: updating to v3 leaves it whole, save included.
+        let v3 = dl.join("GimmzyPort-v3.zip");
+        zip_with(&v3, &[("GimmzyPort/GimmzyLauncher.exe", b"MZ3")]);
+        let third = install_local(p, &v3, Some(&second), true, &progress).expect("update keeping v2");
+        let root3 = package_root(&third.dir, p).unwrap_or(third.dir.clone());
+        assert_eq!(fs::read(root3.join("data/7952987A/saves/slot0")).unwrap(), b"save");
+        assert_eq!(fs::read(root2.join("data/7952987A/saves/slot0")).unwrap(), b"save");
+        assert!(second.dir.exists() && third.dir != second.dir);
+
         let bad = dl.join("GimmzyPort-full.zip");
         zip_with(&bad, &[("GimmzyLauncher.exe", b"MZ"), ("game/game_scarlett_master.exe", b"MZ")]);
-        let e = install_local(p, &bad, Some(&second), &progress).unwrap_err();
+        let e = install_local(p, &bad, Some(&second), false, &progress).unwrap_err();
         assert!(e.contains("game files"), "{e}");
         assert!(second.dir.exists(), "a refused zip leaves the install as it was");
 
         let empty = dl.join("notes.zip");
         zip_with(&empty, &[("readme.txt", b"hi")]);
-        assert!(install_local(p, &empty, Some(&second), &progress).is_err());
+        assert!(install_local(p, &empty, Some(&second), false, &progress).is_err());
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -476,12 +496,12 @@ mod tests {
             checksums: None,
         };
         let progress: Shared = Default::default();
-        let first = install(p, &mk("v1"), None, &progress).expect("first install");
+        let first = install(p, &mk("v1"), None, false, &progress).expect("first install");
         assert!(first.dir.join("darner.exe").is_file());
         assert!(fs::metadata(first.dir.join("darner.exe")).unwrap().len() > 1_000_000);
         fs::create_dir_all(first.dir.join("data/7952987A/saves")).unwrap();
         fs::write(first.dir.join("data/7952987A/saves/slot0"), b"save").unwrap();
-        let second = install(p, &mk("v2"), Some(&first), &progress).expect("update");
+        let second = install(p, &mk("v2"), Some(&first), false, &progress).expect("update");
         assert_eq!(fs::read(second.dir.join("data/7952987A/saves/slot0")).unwrap(), b"save");
         assert!(!first.dir.exists(), "the old version is removed");
         let _ = fs::remove_dir_all(&home);
@@ -499,7 +519,7 @@ mod tests {
         let pick = github::pick(&releases, &p.asset_rules.iter().map(|s| s.to_string()).collect::<Vec<_>>(), false).expect("a Windows build");
         assert!(pick.asset.name.ends_with("windows-x64.zip"), "{}", pick.asset.name);
         assert!(pick.checksums.is_some(), "stable.json found");
-        let i = install(p, &pick, None, &Shared::default()).expect("install");
+        let i = install(p, &pick, None, false, &Shared::default()).expect("install");
         assert!(i.verified, "checked against stable.json");
         assert!(find_program(&i.dir, p.programs).is_some(), "OceanDrive.exe is in the package");
         let _ = fs::remove_dir_all(&home);

@@ -10,6 +10,7 @@ mod github;
 mod install;
 mod launch;
 mod mods;
+mod profiles;
 mod saves;
 mod selfupdate;
 mod storage;
@@ -28,6 +29,7 @@ use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense,
 
 use catalog::{Host, Launch, Level, Project};
 use config::{AfterPlay, Config, Console, CustomPort, Installed, ReleaseCache};
+use profiles::{Profile, SaveMode};
 use github::{Pick, Release};
 use sys::{SystemInfo, Verdict};
 use theme::*;
@@ -62,6 +64,7 @@ enum Change {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Projects,
+    Profiles,
     Mods,
     Saves,
     Settings,
@@ -143,6 +146,29 @@ enum Action {
     Pair(String, String, bool),
     AddModFile,
     RefreshMods,
+    ToggleMod(String, bool),
+    ModFilter(u8),
+    PlayProfile(String),
+    /// Open the profile editor (none: a new profile, for this port if given).
+    EditProfile(Option<String>, Option<String>),
+    CloseProfile,
+    SaveProfile,
+    DeleteProfile(String),
+    /// Profile, mod, on.
+    ProfileMod(String, String, bool),
+    SlotFromShared(String),
+    SlotToShared(String),
+}
+
+/// The profile being made or changed.
+struct ProfileDraft {
+    id: Option<String>,
+    name: String,
+    port: String,
+    version: Option<String>,
+    saves: SaveMode,
+    mods: Vec<String>,
+    error: Option<String>,
 }
 
 /// Waiting for a port's zip to land in Downloads.
@@ -200,6 +226,12 @@ struct App {
     zoom: f32,
     mod_rel: HashMap<String, Rel>,
     mod_jobs: HashMap<String, install::Shared>,
+    /// The profile being played, and the install it plays.
+    running_profile: Option<(String, Installed)>,
+    draft: Option<ProfileDraft>,
+    /// A profile to start once its port version is downloaded.
+    pending_play: Option<String>,
+    mod_filter: u8,
 }
 
 fn main() -> eframe::Result {
@@ -274,6 +306,10 @@ impl App {
             zoom: 1.0,
             mod_rel: HashMap::new(),
             mod_jobs: HashMap::new(),
+            running_profile: None,
+            draft: None,
+            pending_play: None,
+            mod_filter: 0,
         };
         selfupdate::clean_up();
         let args: Vec<String> = std::env::args().collect();
@@ -484,6 +520,45 @@ impl App {
         r
     }
 
+    fn save_profile(&mut self) {
+        let Some(d) = self.draft.as_mut() else { return };
+        let name = d.name.trim().to_string();
+        if name.is_empty() {
+            d.error = Some("Give the profile a name.".into());
+            return;
+        }
+        if catalog::find(&d.port).is_none_or(|p| p.launch == Launch::LinuxOnly) {
+            d.error = Some("Pick a port that runs on Windows.".into());
+            return;
+        }
+        let d = self.draft.take().unwrap();
+        let id = d.id.clone().unwrap_or_else(|| profiles::new_id(&self.cfg, &name));
+        let pr = match self.cfg.profiles.iter_mut().find(|x| x.id == id) {
+            Some(pr) => {
+                pr.name = name.clone();
+                pr.port = d.port;
+                pr.version = d.version;
+                pr.saves = d.saves;
+                pr.mods = d.mods;
+                pr.clone()
+            }
+            None => {
+                let pr = Profile { id, name: name.clone(), port: d.port, version: d.version, saves: d.saves, mods: d.mods, created: config::now(), ..Default::default() };
+                self.cfg.profiles.push(pr.clone());
+                pr
+            }
+        };
+        for key in profiles::prune(&mut self.cfg) {
+            mods::clear(&mut self.cfg, &key);
+        }
+        self.cfg.save();
+        let ready = profiles::install_for(&self.cfg, &pr).is_some();
+        self.say(
+            if ready { format!("Profile {name} saved.") } else { format!("Profile {name} saved. Its port version downloads when you first play it.") },
+            GREEN,
+        );
+    }
+
     fn mod_name(&self, id: &str) -> String {
         mods::get(id)
             .map(|d| d.name.to_string())
@@ -559,6 +634,22 @@ impl App {
                         Err(e) => self.say(e, RED),
                     }
                 }
+                Msg::Installed(key, r) if key.contains('@') => {
+                    self.jobs.remove(&key);
+                    let (port, tag) = key.split_once('@').unwrap_or((&key, ""));
+                    let name = catalog::find(port).map_or("", |p| p.name);
+                    match r {
+                        Ok(i) => {
+                            self.cfg.kept.insert(key.clone(), i);
+                            self.cfg.save();
+                            self.say(format!("{name} {tag} is ready for your profile."), GREEN);
+                        }
+                        Err(e) => {
+                            self.pending_play = None;
+                            self.say(format!("{name} {tag}: {e}"), RED);
+                        }
+                    }
+                }
                 Msg::Installed(id, r) => {
                     self.jobs.remove(&id);
                     let name = catalog::find(&id).map_or("", |p| p.name);
@@ -570,6 +661,14 @@ impl App {
                                 self.say(format!("{name}: its cache stays in its own place ({e})."), YELLOW);
                             }
                             self.say(format!("{name} {} is installed.", i.tag), GREEN);
+                            // The version before stays for the profiles that play it.
+                            if let Some(old) = self.cfg.installed.get(&id).cloned()
+                                && old.dir != i.dir
+                                && old.dir.is_dir()
+                                && profiles::pinned(&self.cfg, &id, &old.tag)
+                            {
+                                self.cfg.kept.insert(profiles::kept_key(&id, &old.tag), old);
+                            }
                             self.cfg.installed.insert(id.clone(), i);
                             self.cfg.save();
                             if self.cfg.pairs.get(&id).is_some_and(|l| !l.is_empty())
@@ -599,12 +698,36 @@ impl App {
             let st = self.cfg.stats.entry(id.clone()).or_default();
             st.seconds += secs;
             st.last = config::now();
+            let played = self.running_profile.take();
+            let prof = played.as_ref().and_then(|(pid, _)| self.cfg.profiles.iter().find(|x| &x.id == pid).cloned());
+            if let Some(pr) = prof.as_ref().and_then(|pr| self.cfg.profiles.iter_mut().find(|x| x.id == pr.id)) {
+                pr.seconds += secs;
+                pr.last = config::now();
+            }
             self.cfg.save();
-            if self.cfg.shared_saves
-                && let (Some(p), Some(inst)) = (catalog::find(&id), self.cfg.installed.get(&id))
+            let mode = prof.as_ref().map(|x| x.saves);
+            let sync = match mode {
+                None | Some(SaveMode::Shared) => self.cfg.shared_saves,
+                Some(SaveMode::Own) => true,
+                Some(SaveMode::Port) => false,
+            };
+            let inst = played.map(|(_, i)| i).or_else(|| self.cfg.installed.get(&id).cloned());
+            if sync
+                && let (Some(p), Some(inst)) = (catalog::find(&id), inst.as_ref())
             {
-                match saves::after_exit(&self.cfg, p, inst) {
-                    Ok(true) => msg.push_str(" Your progress is in your shared save."),
+                let r = match &prof {
+                    Some(pr) if pr.saves == SaveMode::Own => {
+                        let slot = profiles::slot(&self.cfg, &pr.id);
+                        saves::after_exit_in(&self.cfg, p, inst, Some((&slot, &pr.name)))
+                    }
+                    _ => saves::after_exit(&self.cfg, p, inst),
+                };
+                let whose = match &prof {
+                    Some(pr) if pr.saves == SaveMode::Own => format!("{}'s own save", pr.name),
+                    _ => "your shared save".to_string(),
+                };
+                match r {
+                    Ok(true) => msg.push_str(&format!(" Your progress is in {whose}.")),
                     Ok(false) => {}
                     Err(e) => {
                         msg.push_str(&format!(" Your save stayed in {} only: {e}", p.name));
@@ -617,6 +740,19 @@ impl App {
             if self.cfg.restore_after_exit {
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+        // A profile waiting for its port version starts once it is there.
+        if let Some(pid) = self.pending_play.clone()
+            && self.running.is_none()
+        {
+            match self.cfg.profiles.iter().find(|x| x.id == pid).cloned() {
+                Some(pr) if profiles::install_for(&self.cfg, &pr).is_some() => {
+                    self.pending_play = None;
+                    self.play_profile(&pid);
+                }
+                Some(pr) if self.jobs.keys().any(|k| *k == pr.port || k.starts_with(&format!("{}@", pr.port))) => {}
+                _ => self.pending_play = None,
             }
         }
         // Look for port updates again now and then while PortHub stays open.
@@ -705,6 +841,8 @@ impl App {
         let progress: install::Shared = Arc::new(Mutex::new(install::Progress { stage: "Starting".into(), ..Default::default() }));
         self.jobs.insert(id.into(), progress.clone());
         let prev = self.cfg.installed.get(id).cloned();
+        // A profile plays the version being replaced: it stays.
+        let keep = prev.as_ref().is_some_and(|i| profiles::pinned(&self.cfg, id, &i.tag));
         let delete_after = self.cfg.delete_zip_after;
         let downloads = self.cfg.downloads();
         let (tx, ctx, id) = (self.tx.clone(), self.ctx.clone(), id.to_string());
@@ -721,9 +859,9 @@ impl App {
             };
             let p = catalog::find(&id).unwrap();
             let r = match &source {
-                Source::Release(pick) => install::install(p, pick, prev.as_ref(), &progress),
+                Source::Release(pick) => install::install(p, pick, prev.as_ref(), keep, &progress),
                 Source::File(f) => {
-                    let r = install::install_local(p, f, prev.as_ref(), &progress);
+                    let r = install::install_local(p, f, prev.as_ref(), keep, &progress);
                     // Only a zip PortHub picked up from Downloads is tidied away.
                     if r.is_ok() && delete_after && f.parent() == Some(downloads.as_path()) {
                         let _ = std::fs::remove_file(f);
@@ -1007,6 +1145,95 @@ impl App {
                     }
                 }
             }
+            Action::ToggleMod(id, on) => {
+                self.cfg.disabled_mods.retain(|x| *x != id);
+                if !on {
+                    self.cfg.disabled_mods.push(id.clone());
+                }
+                let ports: Vec<String> = self.cfg.pairs.iter().filter(|(_, l)| l.contains(&id)).map(|(p, _)| p.clone()).collect();
+                let mut msg = format!("{} is {}.", self.mod_name(&id), if on { "on" } else { "off: kept with its ports, but loads nowhere" });
+                for port in ports {
+                    if let Err(e) = self.apply_mods(&port) {
+                        msg = format!("{msg} {e}");
+                    }
+                }
+                self.cfg.save();
+                self.say(msg, if on { GREEN } else { DIM });
+            }
+            Action::ModFilter(f) => self.mod_filter = f,
+            Action::PlayProfile(pid) => self.play_profile(&pid),
+            Action::EditProfile(id, port) => {
+                self.draft = Some(match id.and_then(|i| self.cfg.profiles.iter().find(|x| x.id == i).cloned()) {
+                    Some(pr) => ProfileDraft { id: Some(pr.id), name: pr.name, port: pr.port, version: pr.version, saves: pr.saves, mods: pr.mods, error: None },
+                    None => {
+                        let port = port.unwrap_or_else(|| self.cfg.installed.keys().next().cloned().unwrap_or_else(|| self.cfg.selected.clone()));
+                        ProfileDraft { id: None, name: String::new(), port, version: None, saves: SaveMode::Own, mods: vec![], error: None }
+                    }
+                });
+            }
+            Action::CloseProfile => self.draft = None,
+            Action::SaveProfile => self.save_profile(),
+            Action::DeleteProfile(pid) => {
+                if self.running_profile.as_ref().is_some_and(|(r, _)| *r == pid) {
+                    self.say("Close the game first.", YELLOW);
+                    return;
+                }
+                let Some(i) = self.cfg.profiles.iter().position(|x| x.id == pid) else { return };
+                let pr = self.cfg.profiles.remove(i);
+                // Its own save goes to Backups, never away.
+                let slot = profiles::slot(&self.cfg, &pr.id);
+                let mut msg = format!("Profile {} deleted.", pr.name);
+                if saves::info(&slot).exists() {
+                    match saves::backup(&self.cfg, &slot, &format!("profile {}", pr.name)) {
+                        Ok(_) => msg.push_str(" Its save is in Backups."),
+                        Err(e) => {
+                            self.cfg.profiles.insert(i, pr);
+                            self.say(format!("Not deleted: its save could not be backed up ({e})."), RED);
+                            return;
+                        }
+                    }
+                }
+                if let Some(parent) = slot.parent() {
+                    let _ = std::fs::remove_dir_all(parent);
+                }
+                for key in profiles::prune(&mut self.cfg) {
+                    mods::clear(&mut self.cfg, &key);
+                }
+                self.cfg.save();
+                self.snapshot = None;
+                self.say(msg, DIM);
+            }
+            Action::ProfileMod(pid, id, on) => {
+                if let Some(pr) = self.cfg.profiles.iter_mut().find(|x| x.id == pid) {
+                    pr.mods.retain(|x| *x != id);
+                    if on {
+                        pr.mods.push(id);
+                    }
+                    self.cfg.save();
+                }
+            }
+            Action::SlotFromShared(pid) => {
+                let Some(pr) = self.cfg.profiles.iter().find(|x| x.id == pid).cloned() else { return };
+                let slot = profiles::slot(&self.cfg, &pid);
+                match saves::from_slot(&self.cfg, &saves::library(&self.cfg), &slot, &pr.name, "The shared save") {
+                    Ok(()) => self.say(format!("{} now has a copy of your shared save (its old one is in Backups).", pr.name), GREEN),
+                    Err(e) => self.say(e, RED),
+                }
+                self.snapshot = None;
+            }
+            Action::SlotToShared(pid) => {
+                let Some(pr) = self.cfg.profiles.iter().find(|x| x.id == pid).cloned() else { return };
+                let slot = profiles::slot(&self.cfg, &pid);
+                if !saves::info(&slot).exists() {
+                    self.say(format!("{} has no save yet.", pr.name), YELLOW);
+                    return;
+                }
+                match saves::into_library(&self.cfg, &slot, &format!("profile {}", pr.name)) {
+                    Ok(()) => self.say(format!("{}'s save is now your shared save (the old one is in Backups).", pr.name), GREEN),
+                    Err(e) => self.say(e, RED),
+                }
+                self.snapshot = None;
+            }
             Action::RefreshMods => self.refresh_mods(true, false),
             Action::Reset => {
                 // Settings only: what is installed, the game folder, saves and ports stay.
@@ -1203,6 +1430,61 @@ impl App {
     }
 
     fn play(&mut self, id: &str, own_launcher: bool, force: bool) {
+        self.start_game(id, own_launcher, force, None);
+    }
+
+    /// Plays a profile: downloads its port version first if needed.
+    fn play_profile(&mut self, pid: &str) {
+        let Some(pr) = self.cfg.profiles.iter().find(|x| x.id == pid).cloned() else { return };
+        let Some(p) = catalog::find(&pr.port) else {
+            self.say("This profile's port is no longer in PortHub.", YELLOW);
+            return;
+        };
+        if profiles::install_for(&self.cfg, &pr).is_none() {
+            match &pr.version {
+                Some(v) if self.cfg.installed.get(&pr.port).is_none_or(|m| &m.tag != v) => self.install_version(&pr.port, v),
+                _ => self.start_install(&pr.port),
+            }
+            if self.jobs.keys().any(|k| *k == pr.port || k.starts_with(&format!("{}@", pr.port))) {
+                self.pending_play = Some(pid.into());
+                self.say(format!("Downloading {} for {}: it starts when it's ready.", p.name, pr.name), DIM);
+            }
+            return;
+        }
+        if self.verdict(p) == Verdict::Fail {
+            self.say(format!("{} may not run on this PC (see its page).", p.name), YELLOW);
+        }
+        let port = pr.port.clone();
+        self.start_game(&port, false, true, Some(pr));
+    }
+
+    /// Downloads one version of a port beside its main install, for profiles.
+    fn install_version(&mut self, port: &str, tag: &str) {
+        let Some(p) = catalog::find(port) else { return };
+        let key = profiles::kept_key(port, tag);
+        if self.jobs.contains_key(&key) {
+            return;
+        }
+        let Some(rel) = self.releases(port).iter().find(|r| r.tag_name == tag).cloned() else {
+            self.say(format!("{} {tag} is not on its releases page (any more). Pick another version.", p.name), YELLOW);
+            return;
+        };
+        let Some(pick) = self.sys.as_ref().and_then(|sys| github::pick(std::slice::from_ref(&rel), &p.vendor_rules(sys), true)) else {
+            self.say(format!("{} {tag} has no Windows file.", p.name), YELLOW);
+            return;
+        };
+        let progress: install::Shared = Arc::new(Mutex::new(install::Progress { stage: "Starting".into(), ..Default::default() }));
+        self.jobs.insert(key.clone(), progress.clone());
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let p = catalog::find(key.split('@').next().unwrap_or_default()).unwrap();
+            let r = install::install(p, &pick, None, false, &progress);
+            let _ = tx.send(Msg::Installed(key, r));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_game(&mut self, id: &str, own_launcher: bool, force: bool, profile: Option<Profile>) {
         let Some(p) = catalog::find(id) else { return };
         if self.running.is_some() {
             self.say("A game is already running.", YELLOW);
@@ -1217,7 +1499,11 @@ impl App {
             self.confirm_unsupported = Some(id.into());
             return;
         }
-        let Some(inst) = self.cfg.installed.get(id).cloned() else { return };
+        let inst = match &profile {
+            Some(pr) => profiles::install_for(&self.cfg, pr),
+            None => self.cfg.installed.get(id).cloned(),
+        };
+        let Some(inst) = inst else { return };
         if self.busy.is_some() {
             self.say("Wait until the folders have moved.", YELLOW);
             return;
@@ -1228,8 +1514,20 @@ impl App {
             self.say(format!("The cache could not go to your cache folder ({e}); it stays in {}'s own place.", p.name), YELLOW);
         }
         let mut note = None;
-        if self.cfg.shared_saves {
-            match saves::before_start(&self.cfg, p, &inst) {
+        let sync = match profile.as_ref().map(|x| x.saves) {
+            None | Some(SaveMode::Shared) => self.cfg.shared_saves,
+            Some(SaveMode::Own) => true,
+            Some(SaveMode::Port) => false,
+        };
+        if sync {
+            let r = match &profile {
+                Some(pr) if pr.saves == SaveMode::Own => {
+                    let slot = profiles::slot(&self.cfg, &pr.id);
+                    saves::before_start_in(&self.cfg, p, &inst, Some((&slot, &pr.name)))
+                }
+                _ => saves::before_start(&self.cfg, p, &inst),
+            };
+            match r {
                 Ok(n) => note = n,
                 Err(e) => {
                     self.say(format!("Not started, so no save is lost: {e}"), RED);
@@ -1239,7 +1537,15 @@ impl App {
             self.snapshot = None;
         }
         // Its paired mods in, the ones no longer paired out.
-        match mods::apply(&mut self.cfg, p) {
+        let applied = match &profile {
+            Some(pr) => {
+                let key = profiles::install_key(&self.cfg, pr);
+                let list = mods::expand(&self.cfg, &pr.mods);
+                mods::apply_to(&mut self.cfg, &key, &inst, &list)
+            }
+            None => mods::apply(&mut self.cfg, p),
+        };
+        match applied {
             Ok(n) if !n.is_empty() => note = Some(note.map_or(n.clone(), |x| format!("{x} {n}"))),
             Ok(_) => {}
             Err(e) => note = Some(format!("Some mods were not set up: {e}")),
@@ -1249,9 +1555,11 @@ impl App {
         match launch::plan(p, &inst.dir, &exe, series_s, self.cfg.skip_intro, own_launcher, custom).and_then(|pl| launch::start(&pl)) {
             Ok(child) => {
                 self.running = Some((id.into(), child, Instant::now()));
+                self.running_profile = profile.as_ref().map(|pr| (pr.id.clone(), inst.clone()));
                 self.cfg.stats.entry(id.into()).or_default().launches += 1;
                 self.cfg.save();
-                let mut msg = format!("{} is starting. The first start compiles shaders for your card: that can take a while.", p.name);
+                let what = profile.as_ref().map_or(p.name.to_string(), |pr| format!("{} ({})", pr.name, p.name));
+                let mut msg = format!("{what} is starting. The first start compiles shaders for your card: that can take a while.");
                 if let Some(n) = note {
                     msg = format!("{n} {msg}");
                 }
@@ -1395,6 +1703,7 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.view {
                     View::Projects => self.detail(ui, &mut actions),
+                    View::Profiles => self.profiles_view(ui, &mut actions),
                     View::Mods => self.mods_view(ui, &mut actions),
                     View::Saves => self.saves_view(ui, &mut actions),
                     View::Settings => self.settings_view(ui, &mut actions),
@@ -1406,6 +1715,7 @@ impl eframe::App for App {
             self.setup(&ctx, &mut actions);
         }
         self.dialogs(&ctx, &mut actions);
+        self.profile_dialog(&ctx, &mut actions);
         self.confirmations(&ctx, &mut actions);
         self.toast_ui(&ctx);
 
@@ -1641,8 +1951,9 @@ impl App {
         // Tabs.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let w = (ui.available_width() - 18.0) / 4.0;
-            for (v, label) in [(View::Projects, "Ports"), (View::Mods, "Mods"), (View::Saves, "Saves"), (View::Settings, "Settings")] {
+            let w = (ui.available_width() - 16.0) / 5.0;
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (v, label) in [(View::Projects, "Ports"), (View::Profiles, "Profiles"), (View::Mods, "Mods"), (View::Saves, "Saves"), (View::Settings, "Settings")] {
                 let on = self.view == v;
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
                 let p = ui.painter();
@@ -1652,7 +1963,7 @@ impl App {
                 } else {
                     p.rect_filled(rect, CornerRadius::same(9), if resp.hovered() { CARD_HI } else { CARD });
                 }
-                p.text(rect.center(), egui::Align2::CENTER_CENTER, label, heading(15.0), if on { Color32::WHITE } else { DIM });
+                p.text(rect.center(), egui::Align2::CENTER_CENTER, label, heading(12.5), if on { Color32::WHITE } else { DIM });
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -1946,9 +2257,9 @@ impl App {
                         let cur = self.cfg.console.get(p.id).copied().unwrap_or(self.cfg.default_console);
                         let auto = self.console_for_auto();
                         let label = |c: Console| match c {
-                            Console::Auto => format!("Profile: Auto ({})", if auto == Console::SeriesS { "Series S" } else { "Series X" }),
-                            Console::SeriesX => "Profile: Series X (full detail)".into(),
-                            Console::SeriesS => "Profile: Series S (lighter, 8-10 GB cards)".into(),
+                            Console::Auto => format!("Console: Auto ({})", if auto == Console::SeriesS { "Series S" } else { "Series X" }),
+                            Console::SeriesX => "Console: Series X (full detail)".into(),
+                            Console::SeriesS => "Console: Series S (lighter, 8-10 GB cards)".into(),
                         };
                         egui::ComboBox::from_id_salt(("console", p.id)).width(270.0).selected_text(label(cur)).show_ui(ui, |ui| {
                             for c in [Console::Auto, Console::SeriesX, Console::SeriesS] {
@@ -2034,6 +2345,13 @@ impl App {
             card(CARD).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 self.port_mods(ui, p, inst, actions);
+            });
+            ui.add_space(14.0);
+        }
+        if p.launch != Launch::LinuxOnly {
+            card(CARD).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.port_profiles(ui, p, actions);
             });
             ui.add_space(14.0);
         }
@@ -2225,6 +2543,8 @@ impl App {
             }
         });
         ui.add_space(14.0);
+        self.profile_saves(ui, actions);
+        ui.add_space(14.0);
 
         // Backups.
         card(CARD).show(ui, |ui| {
@@ -2257,7 +2577,7 @@ impl App {
         ui.add_space(14.0);
 
         ui.add_space(14.0);
-        if ui.button("Where saves and caches are kept →").clicked() {
+        if ui.button("Where saves and caches are kept").clicked() {
             actions.push(Action::View(View::Settings));
         }
         let _ = &snap.library_fp;
@@ -2973,53 +3293,405 @@ impl App {
     }
 }
 
-// ---------------------------------------------------------------- mods
+// ---------------------------------------------------------------- mods & profiles
 
 const MOD_RULES: &str = "PortHub only lists mods that are open source (code and licence public), are made for offline \
 story mode, install by copying files (no injector, nothing patched in the game), and come from their author's own \
 release page. Downloads are checked against the SHA-256 the release publishes where it publishes one. Mods go into \
 the port's own folder, never into your game folder; any file a mod replaces is backed up and put back when you \
-unpair it. Never use mods or menus online.";
+take it out. Never use mods or menus online.";
+
+/// A mod as the Mods page shows it (from the list, or added by the player).
+struct ModRow {
+    id: String,
+    name: String,
+    by: String,
+    license: String,
+    tagline: String,
+    about: String,
+    key: String,
+    families: Option<Vec<mods::Family>>,
+    loader: bool,
+    custom: bool,
+    url: Option<String>,
+    requires: Vec<String>,
+}
+
+/// An on/off switch.
+fn toggle(ui: &mut Ui, on: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::click());
+    let t = ui.ctx().animate_bool_responsive(resp.id, on);
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(11), if on { PINK } else { LINE });
+    let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
+    p.circle_filled(egui::pos2(x, rect.center().y), 8.0, Color32::WHITE);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A rounded, tickable chip.
+fn chip(ui: &mut Ui, text: &str, on: bool, enabled: bool) -> egui::Response {
+    let label = if on { format!("✔  {text}") } else { text.to_string() };
+    let b = egui::Button::new(RichText::new(label).size(12.5).color(if !enabled { DIM } else if on { Color32::WHITE } else { TEXT }))
+        .fill(if on { PINK.gamma_multiply(0.32) } else { CARD_HI })
+        .stroke(Stroke::new(1.0, if on { PINK } else { LINE }))
+        .corner_radius(CornerRadius::same(255))
+        .min_size(vec2(0.0, 26.0));
+    ui.add_enabled(enabled, b)
+}
+
+fn small_title(ui: &mut Ui, t: &str) {
+    ui.label(RichText::new(t).color(DIM).size(10.5).strong());
+}
 
 impl App {
-    /// The mods card on a port's page: its pairings at a glance.
+    /// The install a profile plays now, or else its port's main one.
+    fn profile_target(&self, pr: &Profile) -> Option<mods::Target> {
+        profiles::install_for(&self.cfg, pr).or_else(|| self.cfg.installed.get(&pr.port).cloned()).as_ref().and_then(mods::target)
+    }
+
+    fn mod_rows(&self) -> Vec<ModRow> {
+        let mut rows: Vec<ModRow> = mods::MODS
+            .iter()
+            .map(|d| ModRow {
+                id: d.id.into(),
+                name: d.name.into(),
+                by: d.owner.into(),
+                license: d.license.into(),
+                tagline: d.tagline.into(),
+                about: d.about.into(),
+                key: d.key.into(),
+                families: Some(d.families()),
+                loader: d.loader,
+                custom: false,
+                url: Some(d.url()),
+                requires: d.requires.iter().map(|r| r.to_string()).collect(),
+            })
+            .collect();
+        rows.extend(self.cfg.custom_mods.iter().map(|m| ModRow {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            by: "you".into(),
+            license: String::new(),
+            tagline: "A mod you added from a file.".into(),
+            about: format!("PortHub's copy is in {}. Only use files from people you trust: a mod runs with the game.", m.dir.display()),
+            key: String::new(),
+            families: None,
+            loader: false,
+            custom: true,
+            url: None,
+            requires: vec![],
+        }));
+        rows
+    }
+
+    fn mod_downloaded(&self, r: &ModRow) -> bool {
+        r.custom || self.cfg.mods.contains_key(&r.id)
+    }
+
+    fn mods_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let rows = self.mod_rows();
+        let downloaded = rows.iter().filter(|r| self.mod_downloaded(r) && !r.loader).count();
+        let on = rows.iter().filter(|r| self.mod_downloaded(r) && !r.loader && mods::enabled(&self.cfg, &r.id)).count();
+        let in_use = rows
+            .iter()
+            .filter(|r| {
+                mods::enabled(&self.cfg, &r.id)
+                    && (self.cfg.pairs.values().any(|l| l.contains(&r.id)) || self.cfg.profiles.iter().any(|p| p.mods.contains(&r.id)))
+            })
+            .count();
+
+        card(CARD).inner_margin(Margin::same(24)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Mods & mod menus").font(heading(28.0)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("➕  Add from a file…").on_hover_text("A .zip, .7z, .asi or .dll you downloaded yourself").clicked() {
+                        actions.push(Action::AddModFile);
+                    }
+                    if ui.button("⟳  Check for updates").clicked() {
+                        actions.push(Action::RefreshMods);
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(
+                    "Download a mod, switch it on, then pick the ports and profiles it loads in. PortHub copies it into the port \
+                     before the game starts and takes it out when you untick it.",
+                )
+                .color(TEXT),
+            );
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                pill(ui, &format!("{downloaded} downloaded"), TEAL);
+                pill(ui, &format!("{on} switched on"), GREEN);
+                pill(ui, &format!("{in_use} in use"), ORANGE);
+                ui.add_space(16.0);
+                for (i, label) in ["All", "Downloaded", "Not downloaded"].iter().enumerate() {
+                    if chip(ui, label, self.mod_filter == i as u8, true).clicked() {
+                        actions.push(Action::ModFilter(i as u8));
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new(RichText::new("🛡  How mods are picked").color(GREEN)).id_salt("modrules").show(ui, |ui| {
+                ui.label(RichText::new(MOD_RULES).color(DIM).size(12.5));
+            });
+        });
+        ui.add_space(14.0);
+
+        let shown: Vec<ModRow> = rows
+            .into_iter()
+            .filter(|r| match self.mod_filter {
+                1 => self.mod_downloaded(r),
+                2 => !self.mod_downloaded(r),
+                _ => true,
+            })
+            .collect();
+        if shown.is_empty() {
+            ui.label(RichText::new("Nothing here yet.").color(DIM));
+        }
+        let wide = ui.available_width() >= WIDE;
+        if wide {
+            let mut it = shown.into_iter().peekable();
+            while it.peek().is_some() {
+                let a = it.next();
+                let b = it.next();
+                ui.columns(2, |c| {
+                    if let Some(a) = a {
+                        self.mod_card(&mut c[0], &a, actions);
+                    }
+                    if let Some(b) = b {
+                        self.mod_card(&mut c[1], &b, actions);
+                    }
+                });
+                ui.add_space(12.0);
+            }
+        } else {
+            for r in shown {
+                self.mod_card(ui, &r, actions);
+                ui.add_space(12.0);
+            }
+        }
+    }
+
+    fn mod_card(&self, ui: &mut Ui, r: &ModRow, actions: &mut Vec<Action>) {
+        let downloaded = self.mod_downloaded(r);
+        let on = mods::enabled(&self.cfg, &r.id);
+        let inst = self.cfg.mods.get(&r.id);
+        let job = self.mod_jobs.get(&r.id).map(|j| j.lock().map(|g| g.clone()).unwrap_or_default());
+        let update = if r.custom { None } else { self.mod_update(&r.id) };
+        let fill = if downloaded && on && !r.loader { CARD_HI } else { CARD };
+        card(fill).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&r.name).font(heading(21.0)).color(if downloaded && !on { DIM } else { TEXT }));
+                    ui.label(RichText::new(format!("by {}", r.by)).color(DIM).size(12.0));
+                });
+                if downloaded && !r.loader {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if toggle(ui, on).on_hover_text(if on { "Switch it off everywhere (its ports are kept)" } else { "Switch it on" }).clicked() {
+                            actions.push(Action::ToggleMod(r.id.clone(), !on));
+                        }
+                        ui.label(RichText::new(if on { "On" } else { "Off" }).color(if on { PINK } else { DIM }).strong());
+                    });
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if !r.license.is_empty() {
+                    pill(ui, &r.license, TEAL);
+                    pill(ui, "Story mode only", ORANGE);
+                }
+                if r.loader {
+                    pill(ui, "Loader", PURPLE);
+                }
+                if r.custom {
+                    pill(ui, "Added by you", PURPLE);
+                }
+                if let Some(j) = &job {
+                    let pct = if j.total > 0 { format!(" {} %", j.done * 100 / j.total) } else { String::new() };
+                    pill(ui, &format!("{}{pct}", if j.stage.is_empty() { "Starting" } else { &j.stage }), ORANGE);
+                } else if let Some(i) = inst {
+                    pill(ui, &short(&i.tag), GREEN);
+                    if i.verified {
+                        pill(ui, "SHA-256 ✔", GREEN);
+                    }
+                    if let Some(t) = &update {
+                        pill(ui, &format!("Update: {}", short(t)), YELLOW);
+                    }
+                } else if !r.custom {
+                    pill(ui, "Not downloaded", DIM);
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new(&r.tagline).color(TEXT).strong());
+            let mut facts = vec![];
+            if !r.key.is_empty() {
+                facts.push(format!("Opens with {}", r.key));
+            }
+            if let Some(f) = &r.families {
+                facts.push(format!("For {}", f.iter().map(|x| x.label()).collect::<Vec<_>>().join(", ")));
+            }
+            if !facts.is_empty() {
+                ui.label(RichText::new(facts.join("  ·  ")).color(DIM).size(12.0));
+            }
+
+            if downloaded && r.loader {
+                ui.add_space(4.0);
+                ui.label(RichText::new("Paired on its own with the mods that need it.").color(DIM).size(12.5));
+            } else if downloaded && !on {
+                ui.add_space(4.0);
+                ui.label(RichText::new("Off: it keeps its ports and profiles, but loads nowhere.").color(DIM).size(12.5).italics());
+            } else if downloaded {
+                ui.add_space(8.0);
+                self.mod_places(ui, r, actions);
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if job.is_some() {
+                    ui.spinner();
+                } else if !downloaded {
+                    if ui.add(egui::Button::new(RichText::new("⬇  Download").color(Color32::WHITE).strong()).fill(PINK).min_size(vec2(0.0, 30.0))).clicked() {
+                        for need in r.requires.iter().filter(|n| !self.cfg.mods.contains_key(*n)) {
+                            actions.push(Action::InstallMod(need.clone()));
+                        }
+                        actions.push(Action::InstallMod(r.id.clone()));
+                    }
+                } else {
+                    if let Some(t) = &update
+                        && ui.add(egui::Button::new(RichText::new(format!("⬆  Update to {}", short(t))).color(Color32::WHITE).strong()).fill(PINK)).clicked()
+                    {
+                        actions.push(Action::InstallMod(r.id.clone()));
+                    }
+                    if ui.button("🗑  Remove").on_hover_text("Takes it out of every port and profile and deletes PortHub's copy").clicked() {
+                        actions.push(Action::RemoveMod(r.id.clone()));
+                    }
+                }
+                match self.mod_rel.get(&r.id) {
+                    Some(Rel::Loading) => {
+                        ui.label(RichText::new("checking…").color(DIM).size(12.0));
+                    }
+                    Some(Rel::Failed(e, _)) => {
+                        ui.label(RichText::new("⚠").color(YELLOW)).on_hover_text(e);
+                    }
+                    _ => {}
+                }
+                if let Some(u) = &r.url {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.hyperlink_to(RichText::new("Source & releases").size(12.5), u);
+                    });
+                }
+            });
+            egui::CollapsingHeader::new(RichText::new("Details").size(12.5).color(DIM)).id_salt(("moddetails", &r.id)).show(ui, |ui| {
+                ui.label(RichText::new(&r.about).color(DIM).size(12.5));
+                if !r.requires.is_empty() {
+                    let names: Vec<String> = r.requires.iter().map(|x| self.mod_name(x)).collect();
+                    ui.label(RichText::new(format!("Needs {} (downloaded and put in along with it).", names.join(", "))).color(DIM).size(12.5));
+                }
+            });
+        });
+    }
+
+    /// The ports and profiles a mod can go into, as chips.
+    fn mod_places(&self, ui: &mut Ui, r: &ModRow, actions: &mut Vec<Action>) {
+        let fits = |t: &mods::Target| r.families.as_ref().is_none_or(|f| f.contains(&t.family));
+        let ports: Vec<(&'static str, &'static str, mods::Target)> = catalog::all()
+            .into_iter()
+            .filter_map(|p| {
+                let t = mods::target(self.cfg.installed.get(p.id)?)?;
+                fits(&t).then_some((p.id, p.name, t))
+            })
+            .collect();
+        small_title(ui, "PORTS");
+        if ports.is_empty() {
+            ui.label(RichText::new("Install a port it works with to use it.").color(DIM).size(12.5));
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (pid, name, t) in &ports {
+                let on = self.cfg.pairs.get(*pid).is_some_and(|l| l.contains(&r.id));
+                let block = if on { None } else { mods::blocker(&self.cfg, pid, &r.id, t) };
+                let resp = chip(ui, name, on, block.is_none());
+                let resp = match &block {
+                    Some(b) => resp.on_disabled_hover_text(format!("Can't: {b}.")),
+                    None => resp.on_hover_text(format!("Loads every time you play {name}. Mods folder: {}", t.mods_dir.display())),
+                };
+                if resp.clicked() {
+                    actions.push(Action::Pair(pid.to_string(), r.id.clone(), !on));
+                }
+            }
+        });
+        let profs: Vec<(Profile, mods::Target)> = self
+            .cfg
+            .profiles
+            .iter()
+            .filter_map(|pr| {
+                let t = self.profile_target(pr)?;
+                fits(&t).then(|| (pr.clone(), t))
+            })
+            .collect();
+        if !profs.is_empty() {
+            ui.add_space(4.0);
+            small_title(ui, "PROFILES");
+            ui.horizontal_wrapped(|ui| {
+                for (pr, t) in &profs {
+                    let on = pr.mods.contains(&r.id);
+                    let block = if on { None } else { mods::blocker_in(&self.cfg, &pr.mods, &r.id, t) };
+                    let resp = chip(ui, &pr.name, on, block.is_none());
+                    let resp = match &block {
+                        Some(b) => resp.on_disabled_hover_text(format!("Can't: {b}.")),
+                        None => resp.on_hover_text("Loads only when you play this profile"),
+                    };
+                    if resp.clicked() {
+                        actions.push(Action::ProfileMod(pr.id.clone(), r.id.clone(), !on));
+                    }
+                }
+            });
+        }
+    }
+
+    /// The mods card on a port's page.
     fn port_mods(&mut self, ui: &mut Ui, p: &Project, inst: &Installed, actions: &mut Vec<Action>) {
         section(ui, "MODS");
         let Some(t) = mods::target(inst) else {
-            ui.label(RichText::new("PortHub doesn't know where this port loads mods from, so it can't pair mods with it.").color(DIM));
+            ui.label(RichText::new("PortHub doesn't know where this port loads mods from, so it can't put mods in it.").color(DIM));
             return;
         };
-        ui.label(RichText::new(format!("Runs on {}. Mods go into {}.", t.family.label(), t.mods_dir.display())).color(DIM).size(12.5));
+        ui.label(RichText::new(format!("Runs on {}. Ticked mods load every time you play it (profiles have their own).", t.family.label())).color(DIM).size(12.5));
         ui.add_space(6.0);
-        let mut ids: Vec<String> = mods::MODS.iter().filter(|d| self.cfg.mods.contains_key(d.id) && d.variant_for(t.family).is_some() && !d.loader).map(|d| d.id.to_string()).collect();
-        ids.extend(self.cfg.custom_mods.iter().map(|m| m.id.clone()));
-        if ids.is_empty() {
+        let rows: Vec<ModRow> = self
+            .mod_rows()
+            .into_iter()
+            .filter(|r| self.mod_downloaded(r) && !r.loader && r.families.as_ref().is_none_or(|f| f.contains(&t.family)))
+            .collect();
+        if rows.is_empty() {
             ui.label(RichText::new("No mods downloaded for it yet.").color(DIM));
         }
         let paired = self.cfg.pairs.get(p.id).cloned().unwrap_or_default();
-        for id in ids {
-            let on = paired.contains(&id);
-            let block = if on { None } else { mods::blocker(&self.cfg, p.id, &id, &t) };
-            ui.horizontal(|ui| {
-                let mut v = on;
-                let key = mods::get(&id).map(|d| format!("  ·  opens with {}", d.key)).unwrap_or_default();
-                let resp = ui.add_enabled(block.is_none(), egui::Checkbox::new(&mut v, RichText::new(self.mod_name(&id)).strong()));
-                if resp.changed() {
-                    actions.push(Action::Pair(p.id.into(), id.clone(), v));
-                }
-                match &block {
-                    Some(b) => ui.label(RichText::new(format!("({b})")).color(DIM).size(12.0)),
-                    None => ui.label(RichText::new(key).color(DIM).size(12.0)),
+        ui.horizontal_wrapped(|ui| {
+            for r in &rows {
+                let on = paired.contains(&r.id);
+                let off = !mods::enabled(&self.cfg, &r.id);
+                let block = if off { Some("switched off on the Mods page".to_string()) } else if on { None } else { mods::blocker(&self.cfg, p.id, &r.id, &t) };
+                let resp = chip(ui, &r.name, on && !off, block.is_none() || on);
+                let resp = match &block {
+                    Some(b) => resp.on_hover_text(format!("Can't: {b}.")),
+                    None if !r.key.is_empty() => resp.on_hover_text(format!("Opens with {}", r.key)),
+                    None => resp,
                 };
-            });
-        }
+                if resp.clicked() {
+                    actions.push(Action::Pair(p.id.into(), r.id.clone(), !on));
+                }
+            }
+        });
         let strays = mods::strays(&self.cfg, &t);
         if !strays.is_empty() {
             ui.add_space(4.0);
             let names: Vec<String> = strays.iter().map(|s| s.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).collect();
             ui.label(
                 RichText::new(format!(
-                    "⚠  This port also loads mods PortHub didn't put there ({}). Two copies of the same menu can clash: remove the extra one by hand.",
+                    "⚠  This port also loads mods PortHub didn't put there ({}). Two copies of one menu can clash: remove the extra one by hand.",
                     names.join(", ")
                 ))
                 .color(YELLOW)
@@ -3027,176 +3699,293 @@ impl App {
             );
         }
         ui.add_space(6.0);
-        if ui.button("Browse mods  →").clicked() {
+        if ui.button("Browse mods").clicked() {
             actions.push(Action::View(View::Mods));
         }
     }
 
-    /// Installed ports a mod could be paired with: (id, name, target).
-    fn mod_ports(&self, families: Option<&[mods::Family]>) -> Vec<(&'static str, &'static str, mods::Target)> {
-        catalog::all()
-            .into_iter()
-            .filter_map(|p| {
-                let t = mods::target(self.cfg.installed.get(p.id)?)?;
-                families.is_none_or(|f| f.contains(&t.family)).then_some((p.id, p.name, t))
-            })
-            .collect()
-    }
-
-    fn pair_boxes(&self, ui: &mut Ui, id: &str, families: Option<&[mods::Family]>, actions: &mut Vec<Action>) {
-        let ports = self.mod_ports(families);
-        if ports.is_empty() {
-            ui.label(RichText::new("Install a port it works with to use it.").color(DIM).size(12.5));
-            return;
+    /// The profiles card on a port's page.
+    fn port_profiles(&self, ui: &mut Ui, p: &Project, actions: &mut Vec<Action>) {
+        section(ui, "PROFILES");
+        let mine: Vec<&Profile> = self.cfg.profiles.iter().filter(|x| x.port == p.id).collect();
+        if mine.is_empty() {
+            ui.label(RichText::new("A profile keeps a version of this port, a save and mods together, to play with one click.").color(DIM).size(12.5));
         }
-        ui.label(RichText::new("Use it with:").color(DIM).size(12.5));
-        ui.horizontal_wrapped(|ui| {
-            for (pid, name, t) in ports {
-                let on = self.cfg.pairs.get(pid).is_some_and(|l| l.iter().any(|x| x == id));
-                let block = if on { None } else { mods::blocker(&self.cfg, pid, id, &t) };
-                let mut v = on;
-                let resp = ui.add_enabled(block.is_none(), egui::Checkbox::new(&mut v, name));
-                let resp = match &block {
-                    Some(b) => resp.on_disabled_hover_text(format!("Can't: {b}.")),
-                    None => resp.on_hover_text(format!("Mods folder: {}", t.mods_dir.display())),
-                };
-                if resp.changed() {
-                    actions.push(Action::Pair(pid.into(), id.into(), v));
+        for pr in mine {
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new("▶  Play").color(Color32::WHITE).strong()).fill(PINK)).clicked() {
+                    actions.push(Action::PlayProfile(pr.id.clone()));
                 }
-                ui.add_space(6.0);
-            }
-        });
+                ui.label(RichText::new(&pr.name).strong());
+                ui.label(RichText::new(format!("{}  ·  {}  ·  {} mod(s)", pr.version.as_deref().map_or("newest".into(), short), pr.saves.label(), pr.mods.len())).color(DIM).size(12.5));
+                if ui.small_button("Edit").clicked() {
+                    actions.push(Action::EditProfile(Some(pr.id.clone()), None));
+                }
+            });
+        }
+        ui.add_space(6.0);
+        if ui.button("➕  New profile for this port").clicked() {
+            actions.push(Action::EditProfile(None, Some(p.id.into())));
+        }
     }
 
-    fn mods_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+    fn profiles_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         card(CARD).inner_margin(Margin::same(24)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("Mods & mod menus").font(heading(28.0)));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Profiles").font(heading(28.0)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(egui::Button::new(RichText::new("➕  New profile").color(Color32::WHITE).strong()).fill(PINK).min_size(vec2(0.0, 32.0))).clicked() {
+                        actions.push(Action::EditProfile(None, None));
+                    }
+                });
+            });
             ui.label(
                 RichText::new(
-                    "Download a mod once, then tick the ports to use it with. PortHub puts it into each port's mods folder \
-                     before the game starts and takes it out again when you untick it. Updates are offered here; they install by \
-                     themselves only with \"Install port and mod updates by themselves\" on in Settings.",
+                    "A profile is a port at the version you choose, with its own save (or the shared one) and its own mods. \
+                     Keep a stable setup and a modded one side by side, or an older version a mod needs.",
                 )
                 .color(TEXT),
             );
-            ui.add_space(8.0);
-            Frame::NONE.fill(GREEN.gamma_multiply(0.08)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+        });
+        ui.add_space(14.0);
+        let list = self.cfg.profiles.clone();
+        if list.is_empty() {
+            card(CARD).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("🛡  How mods are picked").color(GREEN).strong());
-                ui.label(RichText::new(MOD_RULES).color(DIM).size(12.5));
+                ui.label(RichText::new("No profiles yet. Make one with New profile.").color(DIM));
             });
+            return;
+        }
+        let wide = ui.available_width() >= WIDE;
+        if wide {
+            for pair in list.chunks(2) {
+                ui.columns(2, |c| {
+                    for (i, pr) in pair.iter().enumerate() {
+                        self.profile_card(&mut c[i], pr, actions);
+                    }
+                });
+                ui.add_space(12.0);
+            }
+        } else {
+            for pr in &list {
+                self.profile_card(ui, pr, actions);
+                ui.add_space(12.0);
+            }
+        }
+    }
+
+    fn profile_card(&self, ui: &mut Ui, pr: &Profile, actions: &mut Vec<Action>) {
+        let port = catalog::find(&pr.port);
+        let ready = profiles::install_for(&self.cfg, pr).is_some();
+        let key = match &pr.version {
+            Some(v) if self.cfg.installed.get(&pr.port).is_none_or(|m| &m.tag != v) => profiles::kept_key(&pr.port, v),
+            _ => pr.port.clone(),
+        };
+        let job = self.jobs.get(&key).map(|j| j.lock().map(|g| g.clone()).unwrap_or_default());
+        card(CARD).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(&pr.name).font(heading(22.0)));
+            ui.label(RichText::new(port.map_or("A port no longer in PortHub", |p| p.name)).color(DIM).size(12.5));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                match (&pr.version, ready) {
+                    (None, true) => pill(ui, &format!("Newest · {}", short(&self.cfg.installed.get(&pr.port).map(|i| i.tag.clone()).unwrap_or_default())), GREEN),
+                    (None, false) => pill(ui, "Newest · not installed", ORANGE),
+                    (Some(v), true) => pill(ui, &format!("Kept at {}", short(v)), GREEN),
+                    (Some(v), false) => pill(ui, &format!("{} · downloads on first play", short(v)), ORANGE),
+                };
+                pill(ui, pr.saves.label(), if pr.saves == SaveMode::Own { TEAL } else { DIM });
+                pill(ui, &format!("{} mod(s)", pr.mods.iter().filter(|m| mods::enabled(&self.cfg, m)).count()), PURPLE);
+            });
+            if !pr.mods.is_empty() {
+                let names: Vec<String> = pr
+                    .mods
+                    .iter()
+                    .map(|m| if mods::enabled(&self.cfg, m) { self.mod_name(m) } else { format!("{} (off)", self.mod_name(m)) })
+                    .collect();
+                ui.label(RichText::new(names.join(", ")).color(DIM).size(12.5));
+            }
+            if pr.last > 0 {
+                ui.label(RichText::new(format!("Last played {} · {} in all", saves::ago(pr.last), duration(pr.seconds))).color(DIM).size(12.0));
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("⟳  Check for mod updates").clicked() {
-                    actions.push(Action::RefreshMods);
+                if let Some(j) = &job {
+                    ui.spinner();
+                    let pct = if j.total > 0 { format!(" {} %", j.done * 100 / j.total) } else { String::new() };
+                    ui.label(RichText::new(format!("{}{pct}", j.stage)).color(ORANGE));
+                } else if big_button(ui, "▶  PLAY", PINK, port.is_some() && self.running.is_none(), 120.0) {
+                    actions.push(Action::PlayProfile(pr.id.clone()));
                 }
-                if ui.button("➕  Add a mod from a file…").on_hover_text("A .zip, .7z, .asi or .dll you downloaded yourself").clicked() {
-                    actions.push(Action::AddModFile);
+                if ui.button("✏  Edit").clicked() {
+                    actions.push(Action::EditProfile(Some(pr.id.clone()), None));
+                }
+                if ui.button(RichText::new("Delete").color(RED)).on_hover_text("Its own save is kept in Backups").clicked() {
+                    actions.push(Action::DeleteProfile(pr.id.clone()));
                 }
             });
         });
-        ui.add_space(14.0);
+    }
 
-        for def in mods::MODS {
-            let inst = self.cfg.mods.get(def.id).cloned();
-            let job = self.mod_jobs.get(def.id).map(|j| j.lock().map(|g| g.clone()).unwrap_or_default());
-            let update = self.mod_update(def.id);
-            let rel = self.mod_rel.get(def.id);
-            card(CARD).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(def.name).font(heading(22.0)));
-                    pill(ui, def.license, TEAL);
-                    pill(ui, "Open source", GREEN);
-                    pill(ui, "Story mode only", ORANGE);
-                    if def.loader {
-                        pill(ui, "Loader", DIM);
+    /// The profile editor.
+    fn profile_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(mut d) = self.draft.take() else { return };
+        egui::Modal::new(egui::Id::unique("profile")).frame(card(PANEL).inner_margin(Margin::same(24))).show(ctx, |ui| {
+            ui.set_width(540.0);
+            ui.label(RichText::new(if d.id.is_some() { "Edit profile" } else { "New profile" }).font(heading(24.0)).color(PINK));
+            ui.add_space(8.0);
+            small_title(ui, "NAME");
+            ui.add(egui::TextEdit::singleline(&mut d.name).hint_text("Modded run, Stable, Old version…").desired_width(f32::INFINITY));
+            ui.add_space(8.0);
+
+            small_title(ui, "PORT");
+            let pname = catalog::find(&d.port).map_or("Choose a port", |p| p.name);
+            egui::ComboBox::from_id_salt("profile-port").selected_text(pname).width(300.0).show_ui(ui, |ui| {
+                let mut all: Vec<&Project> = catalog::all().into_iter().filter(|p| p.launch != Launch::LinuxOnly).collect();
+                all.sort_by_key(|p| !self.cfg.installed.contains_key(p.id));
+                for p in all {
+                    let label = if self.cfg.installed.contains_key(p.id) { format!("{}  (installed)", p.name) } else { p.name.to_string() };
+                    if ui.selectable_label(d.port == p.id, label).clicked() && d.port != p.id {
+                        d.port = p.id.into();
+                        d.version = None;
                     }
-                    if let Some(i) = &inst {
-                        pill(ui, &format!("Installed {}", short(&i.tag)), GREEN);
-                        if i.verified {
-                            pill(ui, "SHA-256 checked", GREEN);
-                        }
-                    }
-                });
-                ui.label(RichText::new(def.tagline).color(TEXT).strong());
-                ui.label(RichText::new(def.about).color(DIM).size(12.5));
-                ui.add_space(4.0);
-                let works: Vec<&str> = def.families().iter().map(|f| f.label()).collect();
-                ui.label(RichText::new(format!("Works with: {}", works.join(", "))).color(DIM).size(12.5));
-                ui.label(RichText::new(format!("In game: {}", def.key)).color(DIM).size(12.5));
-                if !def.requires.is_empty() {
-                    let names: Vec<String> = def.requires.iter().map(|r| self.mod_name(r)).collect();
-                    ui.label(RichText::new(format!("Needs {} (installed and paired along with it).", names.join(", "))).color(DIM).size(12.5));
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if let Some(j) = &job {
-                        ui.spinner();
-                        let pct = if j.total > 0 { format!(" {} %", j.done * 100 / j.total) } else { String::new() };
-                        ui.label(RichText::new(format!("{}{pct}", if j.stage.is_empty() { "Starting" } else { &j.stage })).color(ORANGE));
-                    } else if inst.is_none() {
-                        let missing: Vec<&str> = def.requires.iter().copied().filter(|r| !self.cfg.mods.contains_key(*r)).collect();
-                        if ui.add(egui::Button::new(RichText::new("⬇  Download").color(Color32::WHITE).strong()).fill(PINK)).clicked() {
-                            for r in missing {
-                                actions.push(Action::InstallMod(r.into()));
-                            }
-                            actions.push(Action::InstallMod(def.id.into()));
-                        }
-                    } else {
-                        if let Some(tag) = &update
-                            && ui.add(egui::Button::new(RichText::new(format!("⬆  Update to {}", short(tag))).color(Color32::WHITE).strong()).fill(PINK)).clicked()
-                        {
-                            actions.push(Action::InstallMod(def.id.into()));
-                        }
-                        if ui.button("🗑  Remove").on_hover_text("Unpairs it everywhere and deletes PortHub's copy").clicked() {
-                            actions.push(Action::RemoveMod(def.id.into()));
-                        }
-                    }
-                    match rel {
-                        Some(Rel::Loading) => {
-                            ui.label(RichText::new("checking…").color(DIM).size(12.0));
-                        }
-                        Some(Rel::Failed(e, _)) => {
-                            ui.label(RichText::new(e).color(YELLOW).size(12.0));
-                        }
-                        _ => {}
-                    }
-                    ui.hyperlink_to(RichText::new("Source & releases").size(12.5), def.url());
-                });
-                if inst.is_some() && !def.loader {
-                    ui.add_space(6.0);
-                    self.pair_boxes(ui, def.id, Some(def.variants.iter().flat_map(|v| v.families.iter().copied()).collect::<Vec<_>>().as_slice()), actions);
                 }
             });
-            ui.add_space(12.0);
-        }
+            ui.add_space(8.0);
 
-        card(CARD).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            section(ui, "YOUR OWN MODS");
+            small_title(ui, "VERSION");
+            let current = self.cfg.installed.get(&d.port).map(|i| i.tag.clone());
+            let mut tags: Vec<String> = self.releases(&d.port).iter().filter(|r| !r.draft).take(12).map(|r| r.tag_name.clone()).collect();
+            for t in current.iter().chain(self.cfg.kept.iter().filter(|(k, _)| k.starts_with(&format!("{}@", d.port))).map(|(_, i)| &i.tag)) {
+                if !tags.contains(t) {
+                    tags.push(t.clone());
+                }
+            }
+            let shown = d.version.clone().map_or("Newest (follows updates)".to_string(), |v| v);
+            egui::ComboBox::from_id_salt("profile-version").selected_text(shown).width(300.0).show_ui(ui, |ui| {
+                if ui.selectable_label(d.version.is_none(), "Newest (follows updates)").clicked() {
+                    d.version = None;
+                }
+                for t in &tags {
+                    let mut label = t.clone();
+                    if current.as_ref() == Some(t) {
+                        label.push_str("  (installed)");
+                    } else if self.cfg.kept.contains_key(&profiles::kept_key(&d.port, t)) {
+                        label.push_str("  (kept)");
+                    }
+                    if ui.selectable_label(d.version.as_ref() == Some(t), label).clicked() {
+                        d.version = Some(t.clone());
+                    }
+                }
+            });
             ui.label(
-                RichText::new(
-                    "Mods you downloaded yourself (.zip, .7z, .asi or .dll). PortHub copies the .asi/.dll and everything beside it into the \
-                     ports you tick. Only add files from people you trust: they run with the game.",
-                )
-                .color(DIM)
-                .size(12.5),
+                RichText::new("A fixed version is kept beside the port's newest one (downloaded on first play) and isn't updated.")
+                    .color(DIM)
+                    .size(12.0),
             );
-            ui.add_space(6.0);
-            for m in self.cfg.custom_mods.clone() {
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&m.name).strong());
-                    if ui.small_button("Remove").clicked() {
-                        actions.push(Action::RemoveMod(m.id.clone()));
+            ui.add_space(8.0);
+
+            small_title(ui, "SAVE");
+            for (m, help) in [
+                (SaveMode::Own, "Its own save: starts fresh, and only this profile plays it. Manage it on the Saves page."),
+                (SaveMode::Shared, "The shared save every port uses (when one shared save is on in Saves)."),
+                (SaveMode::Port, "Whatever save the port has, left alone."),
+            ] {
+                ui.radio_value(&mut d.saves, m, RichText::new(m.label()).strong());
+                ui.label(RichText::new(help).color(DIM).size(12.0));
+            }
+            ui.add_space(8.0);
+
+            small_title(ui, "MODS");
+            let probe = Profile { port: d.port.clone(), version: d.version.clone(), ..Default::default() };
+            let t = self.profile_target(&probe);
+            let rows: Vec<ModRow> = self
+                .mod_rows()
+                .into_iter()
+                .filter(|r| self.mod_downloaded(r) && !r.loader)
+                .filter(|r| match (&t, &r.families) {
+                    (Some(t), Some(f)) => f.contains(&t.family),
+                    _ => true,
+                })
+                .collect();
+            if rows.is_empty() {
+                ui.label(RichText::new("No downloaded mods fit this port. Get some on the Mods page.").color(DIM).size(12.5));
+            }
+            if t.is_none() && !rows.is_empty() {
+                ui.label(RichText::new("Install the port to see which mods fit it.").color(YELLOW).size(12.0));
+            }
+            ui.horizontal_wrapped(|ui| {
+                for r in &rows {
+                    let on = d.mods.contains(&r.id);
+                    let block = if on { None } else { t.as_ref().and_then(|t| mods::blocker_in(&self.cfg, &d.mods, &r.id, t)) };
+                    let resp = chip(ui, &r.name, on, block.is_none());
+                    let resp = match &block {
+                        Some(b) => resp.on_disabled_hover_text(format!("Can't: {b}.")),
+                        None => resp,
+                    };
+                    if resp.clicked() {
+                        d.mods.retain(|x| *x != r.id);
+                        if !on {
+                            d.mods.push(r.id.clone());
+                        }
+                    }
+                }
+            });
+            if let Some(e) = &d.error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(e).color(RED));
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    actions.push(Action::CloseProfile);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(egui::Button::new(RichText::new("Save profile").color(Color32::WHITE).strong()).fill(PINK)).clicked() {
+                        actions.push(Action::SaveProfile);
                     }
                 });
-                self.pair_boxes(ui, &m.id, None, actions);
+            });
+        });
+        self.draft = Some(d);
+    }
+
+    /// The profiles' own saves, on the Saves page.
+    fn profile_saves(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let own: Vec<&Profile> = self.cfg.profiles.iter().filter(|p| p.saves == SaveMode::Own).collect();
+        card(CARD).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section(ui, "PROFILE SAVES");
+            if own.is_empty() {
+                ui.label(RichText::new("Profiles set to \"Own save\" keep their save here, apart from the shared one.").color(DIM).size(12.5));
+                return;
             }
-            if ui.button("➕  Add a mod from a file…").clicked() {
-                actions.push(Action::AddModFile);
+            for pr in own {
+                let slot = profiles::slot(&self.cfg, &pr.id);
+                let i = saves::info(&slot);
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&pr.name).strong());
+                    let port = catalog::find(&pr.port).map_or("", |p| p.name);
+                    if i.exists() {
+                        ui.label(RichText::new(format!("{port} · {} · {} files · {}", saves::ago(i.modified), i.files, mb(i.bytes))).color(DIM).size(12.5));
+                    } else {
+                        ui.label(RichText::new(format!("{port} · empty until it is first played")).color(DIM).size(12.5));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("📥  Copy shared save in").on_hover_text("Its own save is backed up first").clicked() {
+                        actions.push(Action::SlotFromShared(pr.id.clone()));
+                    }
+                    if ui.add_enabled(i.exists(), egui::Button::new("📤  Make it the shared save")).on_hover_text("The shared save is backed up first").clicked() {
+                        actions.push(Action::SlotToShared(pr.id.clone()));
+                    }
+                    if ui.button("📂  Open folder").clicked() {
+                        let _ = std::fs::create_dir_all(&slot);
+                        actions.push(Action::Open(slot.display().to_string()));
+                    }
+                });
             }
         });
     }
