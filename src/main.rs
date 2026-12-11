@@ -9,7 +9,10 @@ mod game;
 mod github;
 mod install;
 mod launch;
+mod memo;
+mod single;
 mod mods;
+mod procs;
 mod profiles;
 mod saves;
 mod selfupdate;
@@ -51,6 +54,8 @@ enum Msg {
     ModInstalled(String, Result<mods::ModInstalled, String>),
     /// A storage task ended: its message, and what changed.
     Done(Result<String, String>, Change),
+    /// The saves, looked at off the window's thread.
+    Snapshot(SaveSnapshot),
 }
 
 /// What a storage task changed, for the settings to follow.
@@ -232,19 +237,48 @@ struct App {
     /// A profile to start once its port version is downloaded.
     pending_play: Option<String>,
     mod_filter: u8,
+    /// The game's own process once its launcher handed over to it.
+    handoff: Option<String>,
+    last_proc_check: Instant,
+    /// The saves are being looked at in the background.
+    snap_pending: bool,
+    snap_stale: bool,
+    last_request: Instant,
 }
 
 fn main() -> eframe::Result {
-    let icon = egui::IconData { rgba: icon_rgba(64), width: 64, height: 64 };
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("PortHub")
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([980.0, 640.0])
-            .with_icon(Arc::new(icon)),
-        ..Default::default()
+    // One PortHub at a time: a second start (say, a desktop shortcut while
+    // PortHub is open) hands its request to the open one and leaves.
+    let _lock = match single::acquire() {
+        Some(l) => l,
+        None => {
+            let args: Vec<String> = std::env::args().collect();
+            let req = args.iter().position(|a| a == "--play").and_then(|i| args.get(i + 1)).map_or("show".to_string(), |id| format!("play {id}"));
+            single::send(&req);
+            return Ok(());
+        }
     };
-    eframe::run_native("PortHub", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
+    let options = |renderer| {
+        let icon = egui::IconData { rgba: icon_rgba(64), width: 64, height: 64 };
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title("PortHub")
+                .with_inner_size([1180.0, 760.0])
+                .with_min_inner_size([980.0, 640.0])
+                .with_icon(Arc::new(icon)),
+            renderer,
+            ..Default::default()
+        }
+    };
+    // Direct3D/Vulkan first: it follows the window across monitors with
+    // different scaling. Old drivers without it get OpenGL.
+    match eframe::run_native("PortHub", options(eframe::Renderer::Wgpu), Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx))))) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!("Direct3D/Vulkan unavailable ({e}); using OpenGL.");
+            eframe::run_native("PortHub", options(eframe::Renderer::Glow), Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
+        }
+    }
 }
 
 /// The window icon, drawn here: a sunset disc over two bay stripes.
@@ -310,6 +344,11 @@ impl App {
             draft: None,
             pending_play: None,
             mod_filter: 0,
+            handoff: None,
+            last_proc_check: Instant::now(),
+            snap_pending: false,
+            snap_stale: true,
+            last_request: Instant::now(),
         };
         selfupdate::clean_up();
         let args: Vec<String> = std::env::args().collect();
@@ -371,31 +410,17 @@ impl App {
     }
 
     fn snapshot(&mut self, force: bool) {
-        if !force && self.snapshot.as_ref().is_some_and(|s| s.at.elapsed() < Duration::from_secs(5)) {
+        let fresh = self.snapshot.as_ref().is_some_and(|s| s.at.elapsed() < Duration::from_secs(5));
+        if self.snap_pending || (fresh && !force && !self.snap_stale) {
             return;
         }
-        let lib = saves::library(&self.cfg);
-        let library_fp = saves::fingerprint(&lib);
-        let mut ports = vec![];
-        let mut seen = HashSet::new();
-        for p in catalog::all().into_iter().filter(|p| p.launch != Launch::LinuxOnly) {
-            let inst = self.cfg.installed.get(p.id);
-            let Some(dir) = saves::save_dir(p, inst) else { continue };
-            // Projects sharing a data folder share a save: list it once.
-            if !seen.insert(dir.clone()) || (inst.is_none() && !dir.exists()) {
-                continue;
-            }
-            let info = saves::info(&dir);
-            let same = info.exists() && saves::fingerprint(&dir) == library_fp;
-            ports.push((p.id, dir, info, same));
-        }
-        self.snapshot = Some(SaveSnapshot {
-            at: Instant::now(),
-            library: saves::info(&lib),
-            library_fp,
-            meta: saves::meta(&self.cfg),
-            ports,
-            backups: saves::list_backups(&self.cfg),
+        self.snap_pending = true;
+        self.snap_stale = false;
+        let cfg = self.cfg.clone();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Snapshot(look_at_saves(&cfg)));
+            ctx.request_repaint();
         });
     }
 
@@ -568,7 +593,12 @@ impl App {
 
     fn poll(&mut self) {
         while let Ok(m) = self.rx.try_recv() {
+            memo::clear();
             match m {
+                Msg::Snapshot(snap) => {
+                    self.snap_pending = false;
+                    self.snapshot = Some(snap);
+                }
                 Msg::Sys(s) => self.sys = Some(s),
                 Msg::Releases(id, Ok(list)) => {
                     self.cache.entries.insert(id.clone(), (config::now(), list.clone()));
@@ -613,7 +643,7 @@ impl App {
                 }
                 Msg::Done(r, change) => {
                     self.busy = None;
-                    self.snapshot = None;
+                    self.snap_stale = true;
                     match change {
                         Change::None => {}
                         Change::PortsRoot(root, moved) => {
@@ -682,16 +712,40 @@ impl App {
                 }
             }
         }
-        if let Some((id, child, started)) = &mut self.running
-            && let Ok(Some(status)) = child.try_wait()
+        // What PortHub started may only be a launcher or script that starts
+        // the game and leaves: then the game's own process is followed, so
+        // saves stay put and Play stays locked until the game really closed.
+        let mut ended: Option<Option<i32>> = None;
+        if let Some((_, child, _)) = &mut self.running {
+            if let Some(proc_name) = &self.handoff {
+                if self.last_proc_check.elapsed() >= Duration::from_secs(2) {
+                    self.last_proc_check = Instant::now();
+                    if !procs::is_running(proc_name) {
+                        ended = Some(None);
+                    }
+                }
+            } else if let Ok(Some(status)) = child.try_wait() {
+                match procs::running_game() {
+                    Some(n) => {
+                        self.handoff = Some(n);
+                        self.last_proc_check = Instant::now();
+                    }
+                    None => ended = Some(status.code()),
+                }
+            }
+        }
+        if let Some(code) = ended
+            && let Some((id, _, started)) = &self.running
         {
+            self.handoff = None;
+            procs::background(false);
             let name = catalog::find(id).map_or("The game", |p| p.name);
             let secs = started.elapsed().as_secs();
-            let msg = match status.code() {
+            let msg = match code {
                 Some(0) | None => format!("{name} closed after {} min.", secs / 60),
                 Some(c) => format!("{name} stopped with exit code {c} after {secs} s. Its logs say why (Open folder)."),
             };
-            let mut color = if status.success() { DIM } else { YELLOW };
+            let mut color = if matches!(code, Some(0) | None) { DIM } else { YELLOW };
             let mut msg = msg;
             let id = id.clone();
             self.running = None;
@@ -735,7 +789,7 @@ impl App {
                     }
                 }
             }
-            self.snapshot = None;
+            self.snap_stale = true;
             self.say(msg, color);
             if self.cfg.restore_after_exit {
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -759,11 +813,29 @@ impl App {
         if self.cfg.check_every_hours > 0
             && self.last_refresh.elapsed() > Duration::from_secs(self.cfg.check_every_hours as u64 * 3600)
             && self.jobs.is_empty()
+            && self.running.is_none()
         {
             self.last_refresh = Instant::now();
             self.refresh(true, false);
         }
-        self.watch_downloads();
+        // While a game runs PortHub stays quiet, so it takes nothing from it.
+        if self.running.is_none() {
+            self.watch_downloads();
+        }
+        if self.last_request.elapsed() >= Duration::from_secs(1) {
+            self.last_request = Instant::now();
+            if let Some(req) = single::take() {
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                if let Some(id) = req.strip_prefix("play ").map(str::trim)
+                    && catalog::find(id).is_some()
+                {
+                    self.cfg.selected = id.to_string();
+                    self.view = View::Projects;
+                    self.autoplay = Some(id.to_string());
+                }
+            }
+        }
         // A desktop shortcut's project starts once PortHub knows this PC.
         if self.sys.is_some()
             && let Some(id) = self.autoplay.take()
@@ -919,6 +991,7 @@ impl App {
     }
 
     fn apply(&mut self, a: Action) {
+        memo::clear();
         match a {
             Action::Select(id) => {
                 self.cfg.selected = id;
@@ -967,7 +1040,7 @@ impl App {
             }
             Action::View(v) => {
                 self.view = v;
-                self.snapshot = None;
+                self.snap_stale = true;
                 if v == View::Mods {
                     self.refresh_mods(false, false);
                 }
@@ -988,7 +1061,7 @@ impl App {
                     },
                     None => self.say("No saves folder found there (look for a 7952987A folder with saves and storage).", YELLOW),
                 }
-                self.snapshot = None;
+                self.snap_stale = true;
             }
             Action::ExportSave => {
                 let Some(dir) = browse_folder("Where to put a copy of your shared save") else { return };
@@ -1003,7 +1076,7 @@ impl App {
                     Ok(()) => self.say("Restored into your shared save. The save it replaced is in Backups too.", GREEN),
                     Err(e) => self.say(e, RED),
                 }
-                self.snapshot = None;
+                self.snap_stale = true;
             }
             Action::ChangeFolder(f) => {
                 let title = match f {
@@ -1200,7 +1273,7 @@ impl App {
                     mods::clear(&mut self.cfg, &key);
                 }
                 self.cfg.save();
-                self.snapshot = None;
+                self.snap_stale = true;
                 self.say(msg, DIM);
             }
             Action::ProfileMod(pid, id, on) => {
@@ -1219,7 +1292,7 @@ impl App {
                     Ok(()) => self.say(format!("{} now has a copy of your shared save (its old one is in Backups).", pr.name), GREEN),
                     Err(e) => self.say(e, RED),
                 }
-                self.snapshot = None;
+                self.snap_stale = true;
             }
             Action::SlotToShared(pid) => {
                 let Some(pr) = self.cfg.profiles.iter().find(|x| x.id == pid).cloned() else { return };
@@ -1232,7 +1305,7 @@ impl App {
                     Ok(()) => self.say(format!("{}'s save is now your shared save (the old one is in Backups).", pr.name), GREEN),
                     Err(e) => self.say(e, RED),
                 }
-                self.snapshot = None;
+                self.snap_stale = true;
             }
             Action::RefreshMods => self.refresh_mods(true, false),
             Action::Reset => {
@@ -1349,7 +1422,7 @@ impl App {
             Ok(()) => self.say(format!("Your shared save is now in {}.", p.name), GREEN),
             Err(e) => self.say(e, RED),
         }
-        self.snapshot = None;
+        self.snap_stale = true;
     }
 
     fn move_folder(&mut self, f: Folder, to: Option<PathBuf>) {
@@ -1490,6 +1563,10 @@ impl App {
             self.say("A game is already running.", YELLOW);
             return;
         }
+        if let Some(n) = procs::running_game() {
+            self.say(format!("{n} is already running. Close it first, so two copies of the game don't start."), YELLOW);
+            return;
+        }
         let Some(exe) = self.game.as_ref().filter(|g| g.ok()).and_then(|g| g.exe.clone()) else {
             self.say("Choose your game folder first.", YELLOW);
             self.apply(Action::Setup(true));
@@ -1534,7 +1611,7 @@ impl App {
                     return;
                 }
             }
-            self.snapshot = None;
+            self.snap_stale = true;
         }
         // Its paired mods in, the ones no longer paired out.
         let applied = match &profile {
@@ -1555,6 +1632,8 @@ impl App {
         match launch::plan(p, &inst.dir, &exe, series_s, self.cfg.skip_intro, own_launcher, custom).and_then(|pl| launch::start(&pl)) {
             Ok(child) => {
                 self.running = Some((id.into(), child, Instant::now()));
+                self.handoff = None;
+                procs::background(true);
                 self.running_profile = profile.as_ref().map(|pr| (pr.id.clone(), inst.clone()));
                 self.cfg.stats.entry(id.into()).or_default().launches += 1;
                 self.cfg.save();
@@ -1722,9 +1801,46 @@ impl eframe::App for App {
         for a in actions {
             self.apply(a);
         }
-        if self.running.is_some() || !self.jobs.is_empty() || self.toast.is_some() || self.busy.is_some() || self.self_job.is_some() || self.view == View::Saves || self.watching.is_some() || !self.mod_jobs.is_empty() {
+        let active = !self.jobs.is_empty() || self.toast.is_some() || self.busy.is_some() || self.self_job.is_some() || self.watching.is_some() || !self.mod_jobs.is_empty();
+        if active {
             ctx.request_repaint_after(Duration::from_millis(500));
+        } else if self.running.is_some() {
+            // Only to notice the game closing: a glance every two seconds.
+            ctx.request_repaint_after(Duration::from_secs(2));
+        } else if self.view == View::Saves {
+            ctx.request_repaint_after(Duration::from_secs(2));
+        } else {
+            // Picks up a second PortHub's request (say, a desktop shortcut).
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
+    }
+}
+
+
+/// Reads every save PortHub shows on the Saves page (hashing them takes a moment).
+fn look_at_saves(cfg: &Config) -> SaveSnapshot {
+    let lib = saves::library(cfg);
+    let library_fp = saves::fingerprint(&lib);
+    let mut ports = vec![];
+    let mut seen = HashSet::new();
+    for p in catalog::all().into_iter().filter(|p| p.launch != Launch::LinuxOnly) {
+        let inst = cfg.installed.get(p.id);
+        let Some(dir) = saves::save_dir(p, inst) else { continue };
+        // Projects sharing a data folder share a save: list it once.
+        if !seen.insert(dir.clone()) || (inst.is_none() && !dir.exists()) {
+            continue;
+        }
+        let info = saves::info(&dir);
+        let same = info.exists() && saves::fingerprint(&dir) == library_fp;
+        ports.push((p.id, dir, info, same));
+    }
+    SaveSnapshot {
+        at: Instant::now(),
+        library: saves::info(&lib),
+        library_fp,
+        meta: saves::meta(cfg),
+        ports,
+        backups: saves::list_backups(cfg),
     }
 }
 
@@ -1893,6 +2009,13 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let build = github::own_build();
                 ui.label(RichText::new(if build > 0 { format!("PortHub build {build}") } else { "PortHub (own build)".into() }).color(DIM).size(11.5));
+                // While a game runs its name takes the place of the PC's details,
+                // so the bar never runs into the game folder.
+                if let Some((id, _, t)) = &self.running {
+                    let name = catalog::find(id).map_or("", |p| p.name);
+                    ui.label(RichText::new(format!("▶ {name} running · {} min", t.elapsed().as_secs() / 60)).color(GREEN));
+                    return;
+                }
                 match &self.sys {
                     None => {
                         ui.spinner();
@@ -1903,10 +2026,6 @@ impl App {
                         ui.label(RichText::new(format!("{:.0} GB RAM", s.ram_mb as f64 / 1024.0)).color(DIM));
                         ui.label(RichText::new(gpu).color(TEAL));
                     }
-                }
-                if let Some((id, _, t)) = &self.running {
-                    let name = catalog::find(id).map_or("", |p| p.name);
-                    ui.label(RichText::new(format!("▶ {name} running · {} min", t.elapsed().as_secs() / 60)).color(GREEN));
                 }
             });
         });
@@ -2283,7 +2402,7 @@ impl App {
                             }
                             if !p.own_launchers.is_empty()
                                 && p.launch != Launch::OwnLauncher
-                                && install::find_program(&inst.dir, p.own_launchers).is_some()
+                                && memo::get(format!("own|{}", inst.dir.display()), || install::find_program(&inst.dir, p.own_launchers).is_some())
                                 && ui.button("Its own launcher").on_hover_text("Every setting this project has, in its own window").clicked()
                             {
                                 actions.push(Action::Play(p.id.into(), true, true));
@@ -2393,7 +2512,7 @@ impl App {
                         .size(12.5),
                 );
                 ui.add_space(6.0);
-                let exes = launch::executables(&inst.dir);
+                let exes = memo::get(format!("exes|{}", inst.dir.display()), || launch::executables(&inst.dir));
                 let rel = |e: &PathBuf| e.strip_prefix(&inst.dir).unwrap_or(e).display().to_string();
                 let cur = self.cfg.program.get(p.id).cloned().unwrap_or_default();
                 let mut changed = false;

@@ -496,6 +496,9 @@ pub struct Target {
     pub also: Vec<PathBuf>,
 }
 
+/// Every runtime program name mods know about.
+pub const RUNTIME_NAMES: &[&str] = &["vodka.exe", "OceanDrive.exe", "darner.exe", "larp.exe", "MiniXS.exe", "bandaid.exe", "victory.exe", "victory-amd.exe", "luna.exe", "luna-new.exe", "vesper.exe"];
+
 const RUNTIMES: &[(Family, &[&str])] = &[
     (Vodka, &["vodka.exe"]),
     (Ocean, &["OceanDrive.exe"]),
@@ -506,6 +509,10 @@ const RUNTIMES: &[(Family, &[&str])] = &[
 
 /// The port's runtime and its mods folder, if PortHub knows them.
 pub fn target(inst: &Installed) -> Option<Target> {
+    crate::memo::get(format!("target|{}", inst.dir.display()), || find_target(inst))
+}
+
+fn find_target(inst: &Installed) -> Option<Target> {
     let (family, exe) = RUNTIMES.iter().find_map(|(f, names)| install::find_program(&inst.dir, names).map(|e| (*f, e)))?;
     let program_dir = exe.parent()?.to_path_buf();
     let in_bin = program_dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin"));
@@ -565,6 +572,12 @@ fn walk(dir: &Path, rel: &Path, out: &mut Vec<(PathBuf, PathBuf)>) {
 
 /// The files a mod puts into a port, as (source, destination).
 pub fn files(cfg: &Config, id: &str, t: &Target) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let src = cfg.mods.get(id).map(|m| format!("{:?}", m.dirs)).or_else(|| cfg.custom_mods.iter().find(|m| m.id == id).map(|m| m.dir.display().to_string())).unwrap_or_default();
+    let key = format!("files|{id}|{src}|{:?}|{}|{}", t.family, t.mods_dir.display(), t.program_dir.display());
+    crate::memo::get(key, || list_files(cfg, id, t))
+}
+
+fn list_files(cfg: &Config, id: &str, t: &Target) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let mut out = vec![];
     let Some(def) = get(id) else {
         // A mod added by hand: its shallowest .dll/.asi and all beside it.
@@ -672,6 +685,7 @@ pub fn apply(cfg: &mut Config, p: &Project) -> Result<String, String> {
 /// `key` (a port's id, or `port@tag` for a version a profile keeps), and
 /// takes out the ones PortHub put there before that are not in the list.
 pub fn apply_to(cfg: &mut Config, key: &str, inst: &Installed, list: &[String]) -> Result<String, String> {
+    crate::memo::clear();
     let Some(t) = target(inst) else {
         clear(cfg, key);
         return Ok(String::new());
@@ -829,6 +843,10 @@ pub fn clear(cfg: &mut Config, port: &str) {
 /// Mod files the port also loads that PortHub did not put there (from an
 /// install by hand): they can load twice or clash.
 pub fn strays(cfg: &Config, t: &Target) -> Vec<PathBuf> {
+    crate::memo::get(format!("strays|{}|{}", t.mods_dir.display(), cfg.placed.len()), || find_strays(cfg, t))
+}
+
+fn find_strays(cfg: &Config, t: &Target) -> Vec<PathBuf> {
     let mut dirs = t.also.clone();
     if !t.shared {
         dirs.push(t.mods_dir.clone());
