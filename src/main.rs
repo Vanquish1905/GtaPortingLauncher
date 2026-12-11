@@ -18,6 +18,7 @@ mod profiles;
 mod saves;
 mod selfupdate;
 mod storage;
+mod testsaves;
 mod sys;
 mod theme;
 mod watch;
@@ -57,6 +58,9 @@ enum Msg {
     Done(Result<String, String>, Change),
     /// The saves, looked at off the window's thread.
     Snapshot(SaveSnapshot),
+    PackInfo(String, Result<testsaves::PackInfo, String>),
+    /// A pack downloaded into a profile (the profile, or why not).
+    PackDone(Result<Profile, String>),
 }
 
 /// What a storage task changed, for the settings to follow.
@@ -164,6 +168,11 @@ enum Action {
     ProfileMod(String, String, bool),
     SlotFromShared(String),
     SlotToShared(String),
+    /// Read a save pack's list of saves.
+    LookPack(String),
+    /// Download a save pack into a new test profile for this port.
+    PackProfile(String, String),
+    PackPort(String),
 }
 
 /// The profile being made or changed.
@@ -245,6 +254,10 @@ struct App {
     snap_pending: bool,
     snap_stale: bool,
     last_request: Instant,
+    packs: HashMap<String, Result<testsaves::PackInfo, String>>,
+    pack_job: Option<(String, install::Shared)>,
+    /// The port a test profile is made for.
+    pack_port: String,
 }
 
 fn main() -> eframe::Result {
@@ -356,6 +369,9 @@ impl App {
             snap_pending: false,
             snap_stale: true,
             last_request: Instant::now(),
+            packs: HashMap::new(),
+            pack_job: None,
+            pack_port: String::new(),
         };
         selfupdate::clean_up();
         let args: Vec<String> = std::env::args().collect();
@@ -602,6 +618,22 @@ impl App {
         while let Ok(m) = self.rx.try_recv() {
             memo::clear();
             match m {
+                Msg::PackInfo(id, r) => {
+                    self.packs.insert(id, r);
+                }
+                Msg::PackDone(r) => {
+                    self.pack_job = None;
+                    match r {
+                        Ok(pr) => {
+                            let port = catalog::find(&pr.port).map_or("", |p| p.name);
+                            self.say(format!("Profile \"{}\" ({port}) is ready under Profiles: play it, then pick a mission in the game's Load menu. Your own save is not touched.", pr.name), GREEN);
+                            self.cfg.profiles.push(pr);
+                            self.cfg.save();
+                            self.snap_stale = true;
+                        }
+                        Err(e) => self.say(format!("The test saves were not set up: {e}"), RED),
+                    }
+                }
                 Msg::Snapshot(snap) => {
                     self.snap_pending = false;
                     self.snapshot = Some(snap);
@@ -1314,6 +1346,41 @@ impl App {
                 }
                 self.snap_stale = true;
             }
+            Action::LookPack(id) => {
+                let Some(pack) = testsaves::get(&id) else { return };
+                self.packs.remove(&id);
+                let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(Msg::PackInfo(pack.id.to_string(), testsaves::look(pack)));
+                    ctx.request_repaint();
+                });
+            }
+            Action::PackPort(port) => self.pack_port = port,
+            Action::PackProfile(id, port) => {
+                let (Some(pack), Some(Ok(info))) = (testsaves::get(&id), self.packs.get(&id).cloned()) else { return };
+                if self.pack_job.is_some() {
+                    return;
+                }
+                let Some(p) = catalog::find(&port) else { return };
+                let mut name = "Test saves".to_string();
+                let mut n = 2;
+                while self.cfg.profiles.iter().any(|x| x.name == name) {
+                    name = format!("Test saves {n}");
+                    n += 1;
+                }
+                let pid = profiles::new_id(&self.cfg, &format!("test-{}", p.id));
+                let pr = Profile { id: pid.clone(), name, port: port.clone(), version: None, saves: SaveMode::Own, mods: vec![], created: config::now(), ..Default::default() };
+                let slot = testsaves::slot_for(&self.cfg, &pid);
+                let library = saves::library(&self.cfg);
+                let progress: install::Shared = Default::default();
+                self.pack_job = Some((id.clone(), progress.clone()));
+                let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+                std::thread::spawn(move || {
+                    let r = testsaves::fetch_into(pack, &info, &slot, Some(&library), &progress).map(|()| pr);
+                    let _ = tx.send(Msg::PackDone(r));
+                    ctx.request_repaint();
+                });
+            }
             Action::RefreshMods => self.refresh_mods(true, false),
             Action::Reset => {
                 // Settings only: what is installed, the game folder, saves and ports stay.
@@ -1808,7 +1875,7 @@ impl eframe::App for App {
         for a in actions {
             self.apply(a);
         }
-        let active = !self.jobs.is_empty() || self.toast.is_some() || self.busy.is_some() || self.self_job.is_some() || self.watching.is_some() || !self.mod_jobs.is_empty();
+        let active = !self.jobs.is_empty() || self.toast.is_some() || self.busy.is_some() || self.self_job.is_some() || self.watching.is_some() || !self.mod_jobs.is_empty() || self.pack_job.is_some();
         if active {
             ctx.request_repaint_after(Duration::from_millis(500));
         } else if self.running.is_some() {
@@ -2670,6 +2737,8 @@ impl App {
         });
         ui.add_space(14.0);
         self.profile_saves(ui, actions);
+        ui.add_space(14.0);
+        self.test_saves(ui, actions);
         ui.add_space(14.0);
 
         // Backups.
@@ -4112,6 +4181,88 @@ impl App {
                         actions.push(Action::Open(slot.display().to_string()));
                     }
                 });
+            }
+        });
+    }
+
+    /// Community save packs, for trying a port at different points of the story.
+    fn test_saves(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let ports: Vec<&Project> = catalog::all().into_iter().filter(|p| self.cfg.installed.contains_key(p.id)).collect();
+        card(CARD).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section(ui, "TEST SAVES");
+            ui.label(
+                RichText::new("Saves other players shared, to try a port at different points of the story. They go into a profile of their own: your save stays as it is.")
+                    .color(DIM)
+                    .size(12.5),
+            );
+            for pack in testsaves::PACKS {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(pack.name).strong());
+                    ui.hyperlink_to(RichText::new(format!("{}/{}/{}", pack.host, pack.owner, pack.repo)).size(12.0), pack.page());
+                });
+                ui.label(RichText::new(pack.about).color(DIM).size(12.0));
+                ui.add_space(4.0);
+                match self.packs.get(pack.id) {
+                    None => {
+                        if ui.button("🔍  Show its saves").on_hover_text(format!("Reads the pack's list from {}", pack.host)).clicked() {
+                            actions.push(Action::LookPack(pack.id.into()));
+                        }
+                    }
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(e).color(RED).size(12.5));
+                        if ui.button("Try again").clicked() {
+                            actions.push(Action::LookPack(pack.id.into()));
+                        }
+                    }
+                    Some(Ok(info)) => {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for (i, sl) in info.slots.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("{:>2}.", i + 1)).color(DIM).monospace());
+                                ui.label(&sl.name);
+                                ui.label(RichText::new(&sl.when).color(DIM).size(12.0));
+                            });
+                        }
+                        ui.label(
+                            RichText::new(format!("{} files · {} · commit {}", info.files.len(), mb(info.bytes), &info.commit[..info.commit.len().min(8)]))
+                                .color(DIM)
+                                .size(12.0),
+                        );
+                        ui.add_space(4.0);
+                        if let Some((id, prog)) = &self.pack_job
+                            && id == pack.id
+                        {
+                            let g = prog.lock().map(|g| (g.stage.clone(), g.done, g.total)).unwrap_or_default();
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(format!("{} {}/{}", g.0, g.1, g.2));
+                            });
+                        } else if ports.is_empty() {
+                            ui.label(RichText::new("Install a port first: the test profile plays with one.").color(YELLOW).size(12.5));
+                        } else {
+                            let cur = ports.iter().find(|p| p.id == self.pack_port).or(ports.first()).copied().unwrap();
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Play them with").color(DIM));
+                                egui::ComboBox::from_id_salt(("packport", pack.id)).selected_text(cur.name).show_ui(ui, |ui| {
+                                    for p in &ports {
+                                        if ui.selectable_label(p.id == cur.id, p.name).clicked() {
+                                            actions.push(Action::PackPort(p.id.into()));
+                                        }
+                                    }
+                                });
+                                if ui
+                                    .button("➕  Make a test profile")
+                                    .on_hover_text("Downloads the saves (each file checked against the pack) into a new profile with its own save")
+                                    .clicked()
+                                {
+                                    actions.push(Action::PackProfile(pack.id.into(), cur.id.into()));
+                                }
+                            });
+                        }
+                    }
+                }
             }
         });
     }

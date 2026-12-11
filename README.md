@@ -58,6 +58,8 @@ archives). It never downloads game files and does not help to get them.
 | --- | --- | --- |
 | Darner | [tyr0nsur/Darner](https://github.com/tyr0nsur/Darner) | NVIDIA RTX, 32 GB RAM |
 | LarpCity (CNF larp) | [larpcity/larp](https://github.com/larpcity/larp) (also gamingwithhomie/larp) | NVIDIA or AMD (separate builds, picked for your card) |
+| funk-larp | [funkyraptorzz/funk-larp](https://github.com/funkyraptorzz/funk-larp) | GPL-3.0-or-later; fetches its runtime DLLs from their publishers once; saves in `%APPDATA%\funk-larp` |
+| LarpCeption | [larpalpatin/LarpCeption](https://github.com/larpalpatin/LarpCeption) | GPL-3.0-or-later; a LarpCity fork, FULL Windows zip |
 | larp-amd | [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) | AMD RX 6000 / 7000 / 9000 |
 | larp-dilih | [RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot) | NVIDIA or AMD |
 | foxhound | [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) | NVIDIA RTX (opens its own launcher) |
@@ -127,6 +129,15 @@ needs:
   *Port's own save* leaves the port's save alone.
 - **Mods**: the mods it plays with, separate from the ones ticked for the port itself. Before the game starts,
   PortHub puts exactly that set into the port.
+
+### Test saves
+
+The **Saves** page lists save packs other players shared, to try a port at different points of the story (now
+`uamo22/gta6-darner-saves` on git.gtahub.st: saves after eight story missions). **Make a test profile** downloads the
+pack's newest files, checks each one against the repository's own hash, and puts them into a new profile with its
+own save, for the port you pick. Play that profile and choose a mission in the game's Load menu. Your shared save is
+not touched; **Make it the shared save** on the Saves page copies a test save over it if you want (the old one is
+backed up first). Packs hold saves only, never game files.
 
 ## Getting it
 

@@ -106,8 +106,20 @@ fn prepare(p: &Project, dir: &Path, progress: &Shared) {
         return;
     }
     set(progress, "Getting what it needs to run", 0, 1);
-    let mut c = std::process::Command::new(&exe);
-    c.args(args.iter()).current_dir(bin);
+    // A PowerShell script the package ships (beside the program), or the program itself.
+    let mut c = match args.first().filter(|a| a.ends_with(".ps1")) {
+        Some(script) => {
+            let mut c = std::process::Command::new("powershell.exe");
+            c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]).arg(bin.join(script)).args(args[1..].iter());
+            c
+        }
+        None => {
+            let mut c = std::process::Command::new(&exe);
+            c.args(args.iter());
+            c
+        }
+    };
+    c.current_dir(bin).stdin(std::process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

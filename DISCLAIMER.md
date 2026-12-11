@@ -54,6 +54,12 @@ copies their files into the port you choose. Use them at your own risk, for offl
 mods, trainers or menus in any online mode. A mod's author can ask for their mod to be removed from PortHub's list by
 opening an issue.
 
+## Shared saves
+
+Save packs on the Saves page are saves other players chose to publish. PortHub downloads them from the pack's own
+repository on request, only into a profile of their own, and never includes or downloads game files. A pack's
+author can ask for it to be removed from PortHub's list by opening an issue.
+
 ## Trademarks
 
 Grand Theft Auto, GTA, GTA VI, Rockstar Games and their logos are trademarks of Take-Two
