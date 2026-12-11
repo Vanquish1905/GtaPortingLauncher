@@ -2107,6 +2107,7 @@ dependencies = [
  "eframe",
  "egui",
  "hex",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",

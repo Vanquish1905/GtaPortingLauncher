@@ -430,7 +430,9 @@ mod tests {
         config::set_ports_root(None);
         let dl = home.join("Downloads");
         fs::create_dir_all(&dl).unwrap();
-        let p = crate::catalog::find("gimmzy").unwrap();
+        // A port shared as a zip only, as the player adds one.
+        crate::catalog::set_custom(&[config::CustomPort { id: "zipport".into(), name: "Zip port".into(), page: String::new(), keywords: vec!["gimmzy".into()] }]);
+        let p = crate::catalog::find("zipport").unwrap();
         let progress: Shared = Default::default();
 
         let v1 = dl.join("GimmzyPort-v1.zip");

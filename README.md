@@ -33,7 +33,7 @@ version of GTA VI on a PC. It is one `.exe` with nothing to install. It:
   video memory, or by you), or opens a project's own launcher. Launch options let you choose the
   program and its arguments (`{game_exe}`, `{game_dir}`, `{console}`), and a desktop shortcut
   starts a project straight away;
-- **sets up ports shared as a zip** (the Gimmzy port on Fluxer, or any port you add with
+- **sets up ports shared as a zip** (any port you add with
   **+ Add a port**): **Get it** opens the port's page, you download the zip in your browser, and
   PortHub notices it in your Downloads folder once the download is finished and sets it up. You
   can also choose a zip, .7z or .exe by hand (**Install from zip…**, on every project). A file that
@@ -80,7 +80,7 @@ archives). It never downloads game files and does not help to get them.
 | VIctory-MA | [MahanYTT/VIctory-MA](https://github.com/MahanYTT/VIctory-MA) | NVIDIA |
 | Leila | [tshadofr/Leila](https://github.com/tshadofr/Leila) | NVIDIA |
 | VIctory RTX 3050 4 GB | [ImTaneax/VIctory-RTX3050-4gb](https://github.com/ImTaneax/VIctory-RTX3050-4gb) | 4 GB NVIDIA cards and laptops |
-| Gimmzy port | its [Fluxer channel](https://fluxer.com/channels/1579033846467272705/1579054254868402179) | shared as a zip only: PortHub picks it up from your Downloads |
+| Gimzzy Larp | [git.gtahub.st/gimzzy/GimzzyLarp](https://git.gtahub.st/gimzzy/GimzzyLarp) | GPL-3.0-or-later; saves in `%APPDATA%\GimzzyLarp` |
 | VIctory xmem | [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) | Linux + AMD only; shown with its install command |
 
 Each project belongs to its authors and is under its own licence. PortHub only links to each

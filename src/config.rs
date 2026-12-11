@@ -200,6 +200,12 @@ pub fn local_join(rel: &str) -> PathBuf {
     join_rel(&local(), rel)
 }
 
+/// `%APPDATA%\\<rel>` (the roaming folder; where it is not set, the local one).
+pub fn roaming_join(rel: &str) -> PathBuf {
+    let base = std::env::var_os("APPDATA").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(local);
+    join_rel(&base, rel)
+}
+
 /// `base\\<rel>`, with `rel` written either way (`vesper\\data`).
 pub fn join_rel(base: &Path, rel: &str) -> PathBuf {
     rel.split(['\\', '/']).filter(|p| !p.is_empty()).fold(base.to_path_buf(), |p, part| p.join(part))

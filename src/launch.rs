@@ -89,8 +89,10 @@ pub fn plan(
                 .ok_or_else(|| format!("{} is missing from the install. Use Repair.", p.programs.join(" / ")))?;
             let env = folders(p, &root, &game_dir);
             let mut plan = layer(exe, root, game, series_s, skip_intro);
-            if !env.is_empty() {
-                plan.env = env;
+            // The project's own folders win over the layer's defaults; the rest stay.
+            for (k, v) in env {
+                plan.env.retain(|(x, _)| *x != k);
+                plan.env.push((k, v));
             }
             Ok(plan)
         }
@@ -128,8 +130,16 @@ fn folders(p: &Project, root: &Path, game_dir: &Path) -> Vec<(String, String)> {
     let Some(prefix) = p.env else { return vec![] };
     let place = |pl: Place| match pl {
         Place::Local(rel) => config::local_join(rel),
+        Place::Roaming(rel) => config::roaming_join(rel),
         Place::Package(rel) => config::join_rel(root, rel),
     };
+    // Saves kept beside the package by an older build move along once.
+    if let Place::Roaming(rel) = p.data {
+        let (old, new) = (root.join("data"), config::roaming_join(rel));
+        if !new.exists() && old.join(crate::saves::TITLE).is_dir() {
+            let _ = crate::install::copy_tree(&old, &new);
+        }
+    }
     vec![
         (format!("{prefix}_DATA_DIR"), place(p.data).display().to_string()),
         (format!("{prefix}_CACHE_DIR"), place(p.cache).display().to_string()),
@@ -202,6 +212,18 @@ fn layer(exe: PathBuf, root: PathBuf, game: String, series_s: bool, skip_intro: 
         }
         if bin.join("fsr").is_dir() {
             env.push(("LARP_FSR_PATH".into(), bin.join("fsr").display().to_string()));
+        }
+        // Switches the player put in bin\extra-env.txt, as the package's own scripts read them.
+        if let Ok(text) = std::fs::read_to_string(bin.join("extra-env.txt")) {
+            for line in text.lines() {
+                if let Some((k, v)) = line.split_once('=')
+                    && k.trim().starts_with("LARP_")
+                    && k.trim().chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    env.retain(|(x, _)| x != k.trim());
+                    env.push((k.trim().to_string(), v.trim().to_string()));
+                }
+            }
         }
     }
     Plan { program: exe, args, cwd: root, env, console: true }
@@ -330,6 +352,37 @@ pub fn open(target: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gimzzy_keeps_its_saves_in_appdata() {
+        let _guard = config::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("porthub-gimzzy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        unsafe {
+            std::env::set_var("APPDATA", home.join("roaming"));
+            std::env::set_var("LOCALAPPDATA", home.join("local"));
+        }
+        let pkg = home.join("GimzzyLarpV4.5.2");
+        std::fs::create_dir_all(pkg.join("bin")).unwrap();
+        std::fs::write(pkg.join("bin/larp.exe"), b"MZ").unwrap();
+        std::fs::write(pkg.join("play.cmd"), b"@echo off").unwrap();
+        std::fs::write(pkg.join("bin/extra-env.txt"), "LARP_PIPELINE_THREADS=16\nnot a switch\n").unwrap();
+        // A save from an older build beside the package.
+        std::fs::create_dir_all(pkg.join("data/7952987A/saves")).unwrap();
+        std::fs::write(pkg.join("data/7952987A/saves/slot0"), b"old").unwrap();
+        let p = crate::catalog::find("gimmzy").unwrap();
+        let game = home.join("game/game_scarlett_master.exe");
+        let pl = plan(p, &pkg, &game, false, true, false, Custom { program: None, args: None }).unwrap();
+        let get = |k: &str| pl.env.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone());
+        let data = home.join("roaming").join("GimzzyLarp").join("data");
+        assert!(pl.program.ends_with("larp.exe"));
+        assert_eq!(get("LARP_DATA_DIR"), Some(data.display().to_string()));
+        assert_eq!(get("LARP_PIPELINE_THREADS").as_deref(), Some("16"));
+        assert_eq!(pl.env.iter().filter(|(x, _)| x == "LARP_DATA_DIR").count(), 1);
+        assert_eq!(std::fs::read(data.join("7952987A/saves/slot0")).unwrap(), b"old");
+        unsafe { std::env::remove_var("APPDATA") };
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn arguments_split_like_a_command_line() {

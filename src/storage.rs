@@ -16,6 +16,7 @@ use crate::install::{self, is_link, merge_move};
 pub fn native_cache(p: &Project, inst: Option<&Installed>) -> Option<PathBuf> {
     match p.cache {
         Place::Local(rel) => Some(config::local_join(rel)),
+        Place::Roaming(rel) => Some(config::roaming_join(rel)),
         Place::Package(rel) => inst.map(|i| install::package_root(&i.dir, p).unwrap_or_else(|| i.dir.clone())).map(|r| config::join_rel(&r, rel)),
     }
 }
@@ -23,7 +24,7 @@ pub fn native_cache(p: &Project, inst: Option<&Installed>) -> Option<PathBuf> {
 /// Its folder under a custom cache root. Projects sharing a cache path share it here too.
 pub fn custom_cache(root: &Path, p: &Project) -> PathBuf {
     match p.cache {
-        Place::Local(rel) => root.join(rel.replace(['\\', '/'], "-")),
+        Place::Local(rel) | Place::Roaming(rel) => root.join(rel.replace(['\\', '/'], "-")),
         Place::Package(_) => root.join(format!("{}-cache", p.id)),
     }
 }

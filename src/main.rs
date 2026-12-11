@@ -9,6 +9,7 @@ mod game;
 mod github;
 mod install;
 mod launch;
+mod dpi;
 mod memo;
 mod single;
 mod mods;
@@ -272,11 +273,17 @@ fn main() -> eframe::Result {
     };
     // Direct3D/Vulkan first: it follows the window across monitors with
     // different scaling. Old drivers without it get OpenGL.
-    match eframe::run_native("PortHub", options(eframe::Renderer::Wgpu), Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx))))) {
+    match eframe::run_native("PortHub", options(eframe::Renderer::Wgpu), Box::new(|cc| {
+        dpi::install(cc);
+        Ok(Box::new(App::new(&cc.egui_ctx)))
+    })) {
         Ok(()) => Ok(()),
         Err(e) => {
             eprintln!("Direct3D/Vulkan unavailable ({e}); using OpenGL.");
-            eframe::run_native("PortHub", options(eframe::Renderer::Glow), Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
+            eframe::run_native("PortHub", options(eframe::Renderer::Glow), Box::new(|cc| {
+                dpi::install(cc);
+                Ok(Box::new(App::new(&cc.egui_ctx)))
+            }))
         }
     }
 }

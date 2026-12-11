@@ -83,6 +83,8 @@ pub enum Place {
     Package(&'static str),
     /// `%LOCALAPPDATA%\<path>`
     Local(&'static str),
+    /// `%APPDATA%\<path>`
+    Roaming(&'static str),
 }
 
 pub struct Project {
@@ -586,26 +588,28 @@ pub static PROJECTS: &[Project] = &[
     },
     Project {
         id: "gimmzy",
-        host: Host::Manual("https://fluxer.com/channels/1579033846467272705/1579054254868402179"),
+        host: Host::Gitea("git.gtahub.st"),
         keywords: &["gimmzy", "gimzy", "gimzzy", "gimmy"],
         custom: false,
-        data: Place::Package("data"),
+        data: Place::Roaming("GimzzyLarp\\data"),
         cache: Place::Package("cache"),
         rank_nvidia: 50,
-        rank_amd: 50,
-        name: "Gimmzy port",
-        owner: "Gimmzy",
-        repo: "",
-        tagline: "Shared on Fluxer only. Download it there, PortHub sets it up.",
-        about: "This port is only shared on its Fluxer server, so PortHub cannot download it by itself. \
-                Press \"Get it from Fluxer\": the channel opens in your browser, you download the zip \
-                there, and PortHub notices it in your Downloads folder and sets it up (or choose the \
-                zip by hand). The 4.0 update is also linked from activity.wtf as https://gofile.io/d/xcniqJn7. Files from a chat server are not checked against a published hash, so \
-                only take them from the port's own channel.",
-        launch: Launch::Auto,
-        asset_rules: &[],
-        programs: &["larp.exe", "victory.exe", "darner.exe"],
-        own_launchers: &[],
+        rank_amd: 40,
+        name: "Gimzzy Larp",
+        owner: "gimzzy",
+        repo: "GimzzyLarp",
+        tagline: "A modified larp build with DLSS/FSR, frame generation and a big F10 menu.",
+        about: "Gimzzy's build of the larp layer (it builds on larp and VIctory), now published with \
+                its source on git.gtahub.st, so PortHub downloads and updates it itself. F10 opens its \
+                settings in game, F9 the performance overlay. Saves and settings live in \
+                %APPDATA%\\GimzzyLarp, where its own play.cmd keeps them too; saves from an older build \
+                beside the package are copied there once. The first start of each version builds the \
+                shader cache: let it finish. Made on an NVIDIA RTX card; AMD and Intel are untested \
+                by the project. GPL-3.0-or-later.",
+        launch: Launch::LayerCli,
+        asset_rules: &["+.zip", "-source", "-src", "-symbols", "-linux"],
+        programs: &["larp.exe"],
+        own_launchers: &["play.cmd", "choose-settings.cmd"],
         requirements: &[
             req(Need::Windows10Build(19041)),
             req(Need::Avx2),
@@ -613,11 +617,12 @@ pub static PROJECTS: &[Project] = &[
             req(Need::VramGb(8)),
             req(Need::RamGb(16)),
             rec(Need::RamGb(32)),
+            rec(Need::NvidiaRtx),
             rec(Need::DiskGb(15)),
         ],
-        best_for: &[GpuVendor::Nvidia, GpuVendor::Amd],
+        best_for: &[GpuVendor::Nvidia],
         supports_series_s: true,
-        env: None,
+        env: Some("LARP"),
         seed: None,
         prepare: None,
     },

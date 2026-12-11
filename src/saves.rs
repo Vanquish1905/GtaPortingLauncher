@@ -27,6 +27,7 @@ const PARTS: [&str; 2] = ["saves", "storage"];
 pub fn data_dir(p: &Project, inst: Option<&Installed>) -> Option<PathBuf> {
     match p.data {
         Place::Local(rel) => Some(config::local_join(rel)),
+        Place::Roaming(rel) => Some(config::roaming_join(rel)),
         Place::Package(rel) => inst.map(|i| install::package_root(&i.dir, p).unwrap_or_else(|| i.dir.clone())).map(|r| config::join_rel(&r, rel)),
     }
 }
