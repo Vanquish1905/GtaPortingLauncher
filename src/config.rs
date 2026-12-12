@@ -32,6 +32,22 @@ pub struct CustomPort {
     pub keywords: Vec<String>,
 }
 
+/// A build PortHub added by itself from activity.wtf's list.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SitePort {
+    pub id: String,
+    pub name: String,
+    pub author: String,
+    /// `github.com` or a Gitea server.
+    pub host: String,
+    pub owner: String,
+    pub repo: String,
+    pub vendors: Vec<String>,
+    pub summary: String,
+    pub added: u64,
+}
+
 /// What a project has been played for.
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -126,6 +142,9 @@ pub struct Config {
     pub hidden_ports: BTreeSet<String>,
     /// How often the activity.wtf ranking is read again, in minutes (0: only when asked).
     pub ranking_minutes: u32,
+    /// Builds new on activity.wtf go into the list by themselves.
+    pub auto_add_builds: bool,
+    pub site_ports: Vec<SitePort>,
 }
 
 impl Default for Config {
@@ -169,6 +188,8 @@ impl Default for Config {
             kept: BTreeMap::new(),
             hidden_ports: BTreeSet::new(),
             ranking_minutes: 20,
+            auto_add_builds: true,
+            site_ports: Vec::new(),
         }
     }
 }
@@ -239,6 +260,7 @@ impl Config {
         let c: Self = std::fs::read_to_string(file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         set_ports_root(c.ports_root.clone());
         crate::catalog::set_custom(&c.custom_ports);
+        crate::catalog::set_site(&c.site_ports);
         c
     }
 

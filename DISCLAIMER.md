@@ -63,7 +63,9 @@ author can ask for it to be removed from PortHub's list by opening an issue.
 ## Ranking data
 
 The Ranking page shows data read from activity.wtf's public build list. The ranks, scores, frame rates and notes are
-that site's and its players', not PortHub's; PortHub shows them as they are and does not check them.
+that site's and its players', not PortHub's; PortHub shows them as they are and does not check them. Builds PortHub adds to its
+list by itself from that site are installed from their authors' own release pages, like every other port, but nobody
+at PortHub has reviewed them; you can turn that off in Settings.
 
 ## Trademarks
 

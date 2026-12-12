@@ -479,6 +479,40 @@ impl App {
         });
     }
 
+    /// Puts builds new on activity.wtf into the list, when PortHub can
+    /// install them by itself (GitHub or a Gitea server, for Windows).
+    fn add_new_builds(&mut self, list: &mut [ranking::Entry]) {
+        let mut added = vec![];
+        for e in list.iter() {
+            let Some((host, owner, repo)) = e.addable() else { continue };
+            if self.cfg.site_ports.iter().any(|s| s.id.eq_ignore_ascii_case(&e.id)) {
+                continue;
+            }
+            self.cfg.site_ports.push(config::SitePort {
+                id: e.id.to_ascii_lowercase(),
+                name: if e.name.is_empty() { e.id.clone() } else { e.name.clone() },
+                author: e.author.clone(),
+                host,
+                owner,
+                repo,
+                vendors: e.vendors.clone(),
+                summary: e.summary.clone(),
+                added: config::now(),
+            });
+            added.push(e.name.clone());
+        }
+        if added.is_empty() {
+            return;
+        }
+        catalog::set_site(&self.cfg.site_ports);
+        for e in list.iter_mut().filter(|e| e.port.is_none()) {
+            e.port = ranking::match_port(&e.id, &e.repo);
+        }
+        self.cfg.save();
+        self.say(format!("New on activity.wtf, added to your list: {}", added.join(", ")), GREEN);
+        self.refresh(false, false);
+    }
+
     /// The port's place in the live ranking, if the site lists it.
     fn rank_of(&self, id: &str) -> Option<&ranking::Entry> {
         self.ranking.iter().find(|e| e.port == Some(id))
@@ -667,7 +701,10 @@ impl App {
                     self.ranking_busy = false;
                     self.ranking_at = Some(Instant::now());
                     match r {
-                        Ok(list) => {
+                        Ok(mut list) => {
+                            if self.cfg.auto_add_builds {
+                                self.add_new_builds(&mut list);
+                            }
                             self.ranking = list;
                             self.ranking_err = None;
                         }
@@ -2633,6 +2670,9 @@ impl App {
                 if best {
                     pill(ui, "★ BEST FOR THIS PC", ORANGE);
                 }
+                if catalog::is_site(p.id) {
+                    pill(ui, "AUTO-ADDED FROM ACTIVITY.WTF", TEAL).on_hover_text("PortHub added this build by itself from activity.wtf's list. Nobody at PortHub has looked at it.");
+                }
                 let (icon, color) = verdict_style(verdict);
                 let v = match verdict {
                     Verdict::Pass => "RUNS HERE",
@@ -3560,6 +3600,10 @@ impl App {
                             changed = true;
                         }
                     });
+                    changed |= ui
+                        .checkbox(&mut self.cfg.auto_add_builds, "Add builds that are new on activity.wtf to the list by themselves")
+                        .on_hover_text("Only ones on GitHub or a Gitea server, for Windows, that PortHub doesn't have. Nobody at PortHub looks at them first.")
+                        .changed();
                     changed |= ui.checkbox(&mut self.cfg.check_self_on_start, "Look for a newer PortHub at start").changed();
                     changed |= ui
                         .checkbox(&mut self.cfg.prereleases_default, "Take test builds (pre-releases) unless a port says otherwise")

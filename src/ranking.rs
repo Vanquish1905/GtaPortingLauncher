@@ -30,6 +30,11 @@ pub struct Entry {
     pub os: String,
     pub summary: String,
     pub repo: String,
+    /// The site's id for it, how the site follows its repository
+    /// (`github`, `gitea`, `untracked`) and whether that repository is gone.
+    pub id: String,
+    pub kind: String,
+    pub unavailable: bool,
     /// The PortHub port it is, when PortHub has it.
     pub port: Option<&'static str>,
 }
@@ -56,7 +61,7 @@ fn key(p: &Project) -> Option<String> {
 /// Builds the site lists under a different id than PortHub's catalog.
 const ALIASES: &[(&str, &str)] = &[("gimzzy-3-0-update", "gimmzy")];
 
-fn match_port(id: &str, repo: &str) -> Option<&'static str> {
+pub fn match_port(id: &str, repo: &str) -> Option<&'static str> {
     let id = ALIASES.iter().find(|(site, _)| site.eq_ignore_ascii_case(id)).map_or(id, |(_, ours)| *ours);
     let repo = repo.to_ascii_lowercase();
     let all = catalog::all();
@@ -96,12 +101,36 @@ pub fn parse(v: &Value) -> Vec<Entry> {
                 vendors: b["vendors"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect(),
                 os: text(&b["os"]),
                 summary: text(&b["summary"]),
+                kind: text(&b["repo"]["kind"]),
+                unavailable: !b["repo"]["unavailableStatus"].is_null() || b["repo"].is_null(),
+                id,
                 repo,
             }
         })
         .collect();
     out.sort_by_key(|e| e.rank);
     out
+}
+
+impl Entry {
+    /// Where PortHub could install it from by itself: a build it doesn't
+    /// have yet, on GitHub or a Gitea server, for Windows, whose repository
+    /// is there. Gives (host, owner, repository).
+    pub fn addable(&self) -> Option<(String, String, String)> {
+        if self.port.is_some() || self.unavailable || self.os == "linux" || !(self.kind == "github" || self.kind == "gitea") {
+            return None;
+        }
+        let mut parts = self.repo.split('/');
+        let (host, owner, repo) = (parts.next()?, parts.next()?, parts.next()?);
+        let ok = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+        if parts.next().is_some() || !ok(host) || !ok(owner) || !ok(repo) || !host.contains('.') || self.id.is_empty() || !ok(&self.id) {
+            return None;
+        }
+        if self.kind == "github" && host != "github.com" {
+            return None;
+        }
+        Some((host.to_ascii_lowercase(), owner.to_string(), repo.to_string()))
+    }
 }
 
 pub fn fetch() -> Result<Vec<Entry>, String> {
@@ -138,5 +167,23 @@ mod tests {
         assert_eq!(l[2].port, None);
         assert!(!l[2].fps_measured);
         assert_eq!(l[2].fps, Some(10.3));
+        assert_eq!(l[2].addable(), None);
+    }
+
+    #[test]
+    fn only_installable_new_builds_are_added() {
+        let v: Value = serde_json::from_str(
+            r#"{"builds":[
+            {"id":"clancy-larp","name":"clancy-larp","rank":1,"os":"windows","repo":{"key":"github.com/ka1qux/clancy-larp","kind":"github","unavailableStatus":null},"removedAt":null},
+            {"id":"cnf","name":"CNF","rank":2,"repo":{"key":"fluxerusercontent.com/a/b/src.zip?x=1","kind":"untracked","unavailableStatus":null},"removedAt":null},
+            {"id":"revive","name":"ReVIve","rank":3,"repo":{"key":"gitgud.io/Jrjy3/ReVIve","kind":"gitea","unavailableStatus":404},"removedAt":null},
+            {"id":"xmem2","name":"x","rank":4,"os":"linux","repo":{"key":"github.com/a/b","kind":"github","unavailableStatus":null},"removedAt":null},
+            {"id":"vodka","name":"vodka","rank":5,"repo":{"key":"github.com/skuza-oss/vodka","kind":"github","unavailableStatus":null},"removedAt":null}
+            ]}"#,
+        )
+        .unwrap();
+        let l = parse(&v);
+        let add: Vec<_> = l.iter().filter_map(|e| e.addable()).collect();
+        assert_eq!(add, vec![("github.com".to_string(), "ka1qux".to_string(), "clancy-larp".to_string())]);
     }
 }

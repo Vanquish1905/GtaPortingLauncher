@@ -107,6 +107,13 @@ any of them; **Get it** opens a build PortHub has. Each port's page shows its ra
 20 minutes while no game is running; **Settings > Updates** changes that (5 minutes to a day, or only when you press
 **Refresh**). The numbers come from activity.wtf and its players, not from PortHub.
 
+**New builds are added by themselves.** When activity.wtf lists a build PortHub doesn't have, and it is on GitHub
+or a Gitea server, for Windows, and its repository is there, PortHub adds it to the list (marked *Auto-added from
+activity.wtf*) and tells you. Nobody at PortHub has looked at those: PortHub takes the likeliest Windows file of the
+newest release and finds what to start; if it doesn't start, choose the program under **Launch options**. Builds
+shared only as a chat or file-host link can't be added this way. **Remove from list** takes one off for good, and
+**Settings > Updates** turns adding off.
+
 ## Mods and mod menus
 
 The **Mods** tab lists a few mods and menus that PortHub can download and set up for you. Download a mod once, switch

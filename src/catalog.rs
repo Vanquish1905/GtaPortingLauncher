@@ -1320,6 +1320,86 @@ pub fn set_custom(ports: &[crate::config::CustomPort]) {
     }
 }
 
+/// Builds PortHub added by itself from activity.wtf's list.
+static SITE: std::sync::RwLock<Vec<&'static Project>> = std::sync::RwLock::new(Vec::new());
+
+/// Registers the builds added from activity.wtf. One a built-in port
+/// already covers (same id or repository) is left out.
+pub fn set_site(ports: &[crate::config::SitePort]) {
+    let list = ports
+        .iter()
+        .filter(|c| {
+            let key = format!("{}/{}/{}", c.host, c.owner, c.repo).to_ascii_lowercase();
+            !PROJECTS.iter().any(|p| {
+                p.id.eq_ignore_ascii_case(&c.id)
+                    || match p.host {
+                        Host::GitHub => format!("github.com/{}/{}", p.owner, p.repo).to_ascii_lowercase() == key,
+                        Host::Gitea(h) => format!("{h}/{}/{}", p.owner, p.repo).to_ascii_lowercase() == key,
+                        Host::Manual(_) => false,
+                    }
+            })
+        })
+        .map(|c| {
+            let has = |v: &str| c.vendors.iter().any(|x| x.eq_ignore_ascii_case(v));
+            let both = c.vendors.is_empty();
+            let mut best = vec![];
+            if has("nvidia") {
+                best.push(GpuVendor::Nvidia);
+            }
+            if has("amd") {
+                best.push(GpuVendor::Amd);
+            }
+            let about = if c.summary.is_empty() {
+                "A build PortHub found on activity.wtf and added by itself. Nobody at PortHub has looked at it: \
+                 PortHub takes the likeliest Windows file of its newest release, finds what to start and starts it \
+                 with your game folder. If it doesn't start, choose the program under \"Launch options\"."
+                    .to_string()
+            } else {
+                format!(
+                    "{} (activity.wtf)\n\nPortHub found this build on activity.wtf and added it by itself; nobody at PortHub \
+                     has looked at it. It takes the likeliest Windows file of its newest release and finds what to start. \
+                     If it doesn't start, choose the program under \"Launch options\".",
+                    c.summary
+                )
+            };
+            let host = if c.host == "github.com" { Host::GitHub } else { Host::Gitea(leak(&c.host)) };
+            &*Box::leak(Box::new(Project {
+                id: leak(&c.id),
+                host,
+                keywords: Box::leak(vec![leak(&c.repo.to_ascii_lowercase())].into_boxed_slice()),
+                custom: false,
+                data: Place::Package("data"),
+                cache: Place::Package("cache"),
+                rank_nvidia: if has("nvidia") || both { 40 } else { 10 },
+                rank_amd: if has("amd") || both { 40 } else { 10 },
+                name: leak(&c.name),
+                owner: leak(&c.owner),
+                repo: leak(&c.repo),
+                tagline: leak(&if c.author.is_empty() { "New on activity.wtf, added by PortHub.".to_string() } else { format!("By {}. New on activity.wtf, added by PortHub.", c.author) }),
+                about: leak(&about),
+                launch: Launch::Auto,
+                asset_rules: &[],
+                programs: &["larp.exe", "victory.exe", "darner.exe"],
+                own_launchers: &[],
+                requirements: CUSTOM_REQS,
+                best_for: Box::leak(best.into_boxed_slice()),
+                supports_series_s: true,
+                env: None,
+                seed: None,
+                prepare: None,
+            }))
+        })
+        .collect();
+    if let Ok(mut g) = SITE.write() {
+        *g = list;
+    }
+}
+
+/// Whether PortHub added this port by itself from activity.wtf.
+pub fn is_site(id: &str) -> bool {
+    SITE.read().is_ok_and(|g| g.iter().any(|p| p.id == id))
+}
+
 /// What a port added by hand is checked against: what every layer needs.
 static CUSTOM_REQS: &[Requirement] =
     &[req(Need::Windows10Build(19041)), req(Need::Avx2), req(Need::MeshShaders), req(Need::RamGb(16))];
@@ -1327,6 +1407,9 @@ static CUSTOM_REQS: &[Requirement] =
 /// Every project: the built-in ones, then the player's.
 pub fn all() -> Vec<&'static Project> {
     let mut v: Vec<&'static Project> = PROJECTS.iter().collect();
+    if let Ok(g) = SITE.read() {
+        v.extend(g.iter().copied());
+    }
     if let Ok(g) = CUSTOM.read() {
         v.extend(g.iter().copied());
     }
