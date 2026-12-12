@@ -274,6 +274,7 @@ struct App {
     ranking_err: Option<String>,
     ranking_busy: bool,
     ranking_sort: u8,
+    ranking_filter: u8,
 }
 
 fn main() -> eframe::Result {
@@ -393,6 +394,7 @@ impl App {
             ranking_err: None,
             ranking_busy: false,
             ranking_sort: 0,
+            ranking_filter: 0,
         };
         selfupdate::clean_up();
         let args: Vec<String> = std::env::args().collect();
@@ -2053,6 +2055,32 @@ fn pill(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
         .response
 }
 
+/// A small figure with its name above and, when it is a share, a thin bar under it.
+fn stat(ui: &mut Ui, name: &str, value: &str, color: Color32, frac: Option<f32>) -> egui::Response {
+    stat_with(ui, name, value, color, frac, None)
+}
+
+fn stat_with(ui: &mut Ui, name: &str, value: &str, color: Color32, frac: Option<f32>, extra: Option<(String, Color32)>) -> egui::Response {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(RichText::new(name).color(DIM).size(10.5).strong());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.label(RichText::new(value).font(heading(19.0)).color(color));
+            if let Some((t, c)) = extra {
+                ui.label(RichText::new(t).color(c).size(11.5).strong());
+            }
+        });
+        if let Some(f) = frac {
+            let (rect, _) = ui.allocate_exact_size(vec2(64.0, 4.0), Sense::hover());
+            ui.painter().rect_filled(rect, CornerRadius::same(2), BG);
+            let w = f.clamp(0.0, 1.0) * rect.width();
+            ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, vec2(w, rect.height())), CornerRadius::same(2), color.gamma_multiply(0.9));
+        }
+    })
+    .response
+}
+
 /// A small section title with a coloured tick before it.
 fn section(ui: &mut Ui, text: &str) {
     ui.horizontal(|ui| {
@@ -2422,16 +2450,32 @@ impl App {
             }
             return;
         }
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Sort by").color(DIM));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            ui.label(RichText::new("Sort by").color(DIM).size(12.5));
             for (i, l) in ["Rank", "FPS", "Stability", "Fidelity"].iter().enumerate() {
                 if chip(ui, l, self.ranking_sort == i as u8, true).clicked() {
                     self.ranking_sort = i as u8;
                 }
             }
+            ui.add_space(14.0);
+            ui.label(RichText::new("Show").color(DIM).size(12.5));
+            for (i, l) in ["All", "In PortHub", "Installed"].iter().enumerate() {
+                if chip(ui, l, self.ranking_filter == i as u8, true).clicked() {
+                    self.ranking_filter = i as u8;
+                }
+            }
         });
-        ui.add_space(6.0);
-        let mut list: Vec<&ranking::Entry> = self.ranking.iter().collect();
+        ui.add_space(10.0);
+        let mut list: Vec<&ranking::Entry> = self
+            .ranking
+            .iter()
+            .filter(|e| match self.ranking_filter {
+                1 => e.port.is_some(),
+                2 => e.port.is_some_and(|id| self.cfg.installed.contains_key(id)),
+                _ => true,
+            })
+            .collect();
         let key = |v: Option<f64>| -(v.unwrap_or(-1.0) * 100.0) as i64;
         match self.ranking_sort {
             1 => list.sort_by_key(|e| key(e.fps)),
@@ -2439,27 +2483,45 @@ impl App {
             3 => list.sort_by_key(|e| key(e.fidelity)),
             _ => {}
         }
+        if list.is_empty() {
+            ui.label(RichText::new("Nothing to show with this filter.").color(DIM));
+        }
         let top = list.iter().filter_map(|e| e.fps).fold(1.0f64, f64::max);
         for e in list {
-            card(CARD).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
+            let installed = e.port.is_some_and(|id| self.cfg.installed.contains_key(id));
+            let accent = match e.rank {
+                1 => ORANGE,
+                2 => PINK,
+                3 => PURPLE,
+                _ => LINE,
+            };
+            let resp = card(CARD).inner_margin(Margin { left: 18, right: 16, top: 14, bottom: 14 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let rank_color = match e.rank {
-                        1 => ORANGE,
-                        2 | 3 => PINK,
-                        _ => DIM,
-                    };
-                    ui.add_sized(vec2(44.0, 30.0), egui::Label::new(RichText::new(format!("#{}", e.rank)).font(heading(22.0)).color(rank_color)));
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
+                let full = ui.available_width();
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    // Rank badge.
+                    let (r, _) = ui.allocate_exact_size(vec2(46.0, 46.0), Sense::hover());
+                    let c = r.center();
+                    ui.painter().circle(c, 22.0, accent.gamma_multiply(if e.rank <= 3 { 0.22 } else { 0.5 }), Stroke::new(1.5, if e.rank <= 3 { accent } else { LINE }));
+                    ui.painter().text(c, egui::Align2::CENTER_CENTER, e.rank.to_string(), heading(if e.rank < 10 { 20.0 } else { 17.0 }), if e.rank <= 3 { accent } else { TEXT });
+                    // Middle: name, tags, stats, note.
+                    let mid = (full - 46.0 - 130.0 - 28.0).max(200.0);
+                    ui.allocate_ui_with_layout(vec2(mid, 10.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_min_width(mid);
+                        ui.set_max_width(mid);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
                             if e.repo.is_empty() || e.repo.contains('?') {
-                                ui.label(RichText::new(&e.name).font(heading(17.0)).color(TEXT));
+                                ui.label(RichText::new(&e.name).font(heading(18.0)).color(TEXT));
                             } else {
-                                ui.hyperlink_to(RichText::new(&e.name).font(heading(17.0)).color(TEXT), format!("https://{}", e.repo));
+                                ui.hyperlink_to(RichText::new(&e.name).font(heading(18.0)).color(TEXT), format!("https://{}", e.repo))
+                                    .on_hover_text(format!("Open {}", e.repo));
                             }
                             if !e.author.is_empty() {
                                 ui.label(RichText::new(format!("by {}", e.author)).color(DIM).size(12.0));
                             }
+                            ui.add_space(4.0);
                             if !e.status.is_empty() {
                                 pill(ui, &e.status.to_uppercase(), if e.status == "Playable" { GREEN } else { YELLOW });
                             }
@@ -2470,59 +2532,74 @@ impl App {
                                 pill(ui, "LINUX", TEAL);
                             }
                         });
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 14.0;
-                            let score = e.score.map_or("–".to_string(), |s| format!("{s:.0}"));
-                            let delta = e.delta.filter(|d| d.abs() >= 0.5).map_or(String::new(), |d| format!(" ({d:+.0})"));
-                            ui.label(RichText::new(format!("Score {score}{delta}")).strong().color(TEXT))
-                                .on_hover_text(if e.confidence.is_empty() { "activity.wtf's score".to_string() } else { format!("activity.wtf's score, {} confidence", e.confidence) });
-                            let fps = e.fps.map_or("–".to_string(), |f| format!("{f:.1} FPS"));
-                            let r = ui.label(RichText::new(fps).strong().color(if e.fps_measured { GREEN } else { YELLOW }));
-                            r.on_hover_text(if e.fps_measured { format!("Measured on activity.wtf's test PC ({})", e.fps_gpu) } else { "Estimated or reported, not measured on the site's test PC".to_string() });
-                            if let Some(f) = e.fps {
-                                let (rect, _) = ui.allocate_exact_size(vec2(90.0, 6.0), Sense::hover());
-                                ui.painter().rect_filled(rect, CornerRadius::same(3), BG);
-                                let w = (f / top).clamp(0.0, 1.0) as f32 * rect.width();
-                                ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, vec2(w, rect.height())), CornerRadius::same(3), PINK);
-                            }
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(22.0, 8.0);
                             let pct = |v: Option<f64>| v.map_or("–".to_string(), |v| format!("{v:.0}%"));
-                            ui.label(RichText::new(format!("Stability {}", pct(e.stability))).color(DIM));
-                            ui.label(RichText::new(format!("Fidelity {}", pct(e.fidelity))).color(DIM));
+                            let fps_color = if e.fps_measured { GREEN } else { YELLOW };
+                            stat(ui, "AVG FPS", &e.fps.map_or("–".to_string(), |f| format!("{f:.1}")), fps_color, e.fps.map(|f| (f / top) as f32))
+                                .on_hover_text(if e.fps_measured { format!("Measured on activity.wtf's test PC ({})", e.fps_gpu) } else { "Estimated or reported by testers, not measured on the site's test PC".to_string() });
+                            let score = e.score.map_or("–".to_string(), |s| format!("{s:.0}"));
+                            let delta = e.delta.filter(|d| d.abs() >= 0.5);
+                            let sr = stat_with(ui, "SCORE", &score, TEXT, e.score.map(|s| (s / 100.0) as f32), delta.map(|d| (format!("{d:+.0}"), if d > 0.0 { GREEN } else { RED })));
+                            sr.on_hover_text(if e.confidence.is_empty() { "activity.wtf's score (change since its last update)".to_string() } else { format!("activity.wtf's score, {} confidence (change since its last update)", e.confidence) });
+                            stat(ui, "STABILITY", &pct(e.stability), TEXT, e.stability.map(|v| (v / 100.0) as f32));
+                            stat(ui, "FIDELITY", &pct(e.fidelity), TEXT, e.fidelity.map(|v| (v / 100.0) as f32));
                             if e.story.is_some() {
-                                ui.label(RichText::new(format!("Story {}", pct(e.story))).color(DIM));
+                                stat(ui, "STORY", &pct(e.story), TEXT, e.story.map(|v| (v / 100.0) as f32));
                             }
                             if !e.render.is_empty() {
-                                ui.label(RichText::new(format!("Renders {}", e.render)).color(DIM));
+                                stat(ui, "RENDERS", &e.render, TEXT, None);
                             }
                         });
                         if !e.summary.is_empty() {
+                            ui.add_space(8.0);
                             ui.label(RichText::new(&e.summary).color(DIM).size(12.0));
                         }
                     });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| match e.port {
-                        Some(id) => {
-                            let installed = self.cfg.installed.contains_key(id);
-                            let hidden = self.cfg.hidden_ports.contains(id);
-                            if hidden {
-                                if ui.button("Bring back").on_hover_text("You took it off the list").clicked() {
-                                    actions.push(Action::ShowPort(id.into()));
+                    // Right: what PortHub can do with it.
+                    ui.allocate_ui_with_layout(vec2(130.0, 46.0), Layout::top_down(Align::Center), |ui| {
+                        ui.set_width(130.0);
+                        ui.add_space(4.0);
+                        match e.port {
+                            Some(id) => {
+                                let hidden = self.cfg.hidden_ports.contains(id);
+                                let (text, fill) = if hidden {
+                                    ("Bring back", CARD_HI)
+                                } else if installed {
+                                    ("Open", CARD_HI)
+                                } else {
+                                    ("Get it", PINK.gamma_multiply(0.85))
+                                };
+                                let b = egui::Button::new(RichText::new(text).color(Color32::WHITE).strong()).fill(fill).min_size(vec2(120.0, 34.0));
+                                if ui.add(b).on_hover_text(if hidden { "You took it off the list" } else { "Open it in PortHub" }).clicked() {
+                                    if hidden {
+                                        actions.push(Action::ShowPort(id.into()));
+                                    } else {
+                                        actions.push(Action::Select(id.into()));
+                                        actions.push(Action::View(View::Projects));
+                                    }
                                 }
-                            } else if ui.button(if installed { "Open" } else { "Get it" }).clicked() {
-                                actions.push(Action::Select(id.into()));
-                                actions.push(Action::View(View::Projects));
+                                ui.add_space(4.0);
+                                if installed {
+                                    ui.label(RichText::new("✔ Installed").color(GREEN).size(12.0));
+                                }
                             }
-                            if installed {
-                                pill(ui, "INSTALLED", GREEN);
+                            None => {
+                                ui.label(RichText::new("Not in PortHub").color(DIM).size(12.0))
+                                    .on_hover_text("No release PortHub can install (private, source only, or taken down), or not added yet");
                             }
-                        }
-                        None => {
-                            ui.label(RichText::new("not in PortHub").color(DIM).size(12.0))
-                                .on_hover_text("No release PortHub can install (private, source only, or taken down), or not added yet");
                         }
                     });
                 });
             });
-            ui.add_space(6.0);
+            // A coloured edge for the podium and for what you have installed.
+            let edge = if installed { GREEN } else { accent };
+            if installed || e.rank <= 3 {
+                let r = resp.response.rect;
+                ui.painter().rect_filled(egui::Rect::from_min_max(r.left_top() + vec2(0.0, 12.0), r.left_bottom() + vec2(3.0, -12.0)), CornerRadius::same(2), edge);
+            }
+            ui.add_space(8.0);
         }
     }
 
@@ -2735,7 +2812,8 @@ impl App {
         } else if installed.is_some() || p.supports_series_s {
             card(CARD).inner_margin(Margin::symmetric(18, 12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                     if p.supports_series_s && p.launch != Launch::OwnLauncher {
                         let cur = self.cfg.console.get(p.id).copied().unwrap_or(self.cfg.default_console);
                         let auto = self.console_for_auto();
@@ -2752,40 +2830,38 @@ impl App {
                             }
                         });
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(inst) = &installed {
-                            if ui.button("Uninstall").on_hover_text("Saves are kept in a backup").clicked() {
-                                actions.push(Action::AskUninstall(p.id.into()));
-                            }
-                            if ui.button("Folder").on_hover_text(inst.dir.display().to_string()).clicked() {
-                                let root = install::package_root(&inst.dir, p).unwrap_or(inst.dir.clone());
-                                actions.push(Action::Open(root.display().to_string()));
-                            }
-                            if cfg!(windows) && ui.button("Desktop shortcut").on_hover_text("A shortcut that starts this project straight away").clicked() {
-                                actions.push(Action::Shortcut(p.id.into()));
-                            }
-                            if !p.own_launchers.is_empty()
-                                && p.launch != Launch::OwnLauncher
-                                && memo::get(format!("own|{}", inst.dir.display()), || install::find_program(&inst.dir, p.own_launchers).is_some())
-                                && ui.button("Its own launcher").on_hover_text("Every setting this project has, in its own window").clicked()
-                            {
-                                actions.push(Action::Play(p.id.into(), true, true));
-                            }
-                            if p.is_manual() {
-                                if ui.button("Update from zip…").on_hover_text("Install a newer zip; saves and settings come along").clicked() {
-                                    actions.push(Action::PickZip(p.id.into()));
-                                }
-                                if !page.is_empty() && ui.button("Get a newer zip").clicked() {
-                                    actions.push(Action::GetIt(p.id.into()));
-                                }
-                            } else if update.is_none() && job.is_none() && pick.is_some() && ui.button("Repair").on_hover_text("Download this version again").clicked() {
-                                actions.push(Action::Install(p.id.into()));
-                            }
+                    if let Some(inst) = &installed {
+                        if ui.button("Folder").on_hover_text(inst.dir.display().to_string()).clicked() {
+                            let root = install::package_root(&inst.dir, p).unwrap_or(inst.dir.clone());
+                            actions.push(Action::Open(root.display().to_string()));
                         }
-                        if ui.button(RichText::new("Remove from list").color(RED)).on_hover_text("Takes this port off the list (installed: it is uninstalled, saves backed up). Settings brings it back.").clicked() {
-                            actions.push(Action::HidePort(p.id.into()));
+                        if !p.own_launchers.is_empty()
+                            && p.launch != Launch::OwnLauncher
+                            && memo::get(format!("own|{}", inst.dir.display()), || install::find_program(&inst.dir, p.own_launchers).is_some())
+                            && ui.button("Its own launcher").on_hover_text("Every setting this project has, in its own window").clicked()
+                        {
+                            actions.push(Action::Play(p.id.into(), true, true));
                         }
-                    });
+                        if cfg!(windows) && ui.button("Desktop shortcut").on_hover_text("A shortcut that starts this project straight away").clicked() {
+                            actions.push(Action::Shortcut(p.id.into()));
+                        }
+                        if p.is_manual() {
+                            if ui.button("Update from zip…").on_hover_text("Install a newer zip; saves and settings come along").clicked() {
+                                actions.push(Action::PickZip(p.id.into()));
+                            }
+                            if !page.is_empty() && ui.button("Get a newer zip").clicked() {
+                                actions.push(Action::GetIt(p.id.into()));
+                            }
+                        } else if update.is_none() && job.is_none() && pick.is_some() && ui.button("Repair").on_hover_text("Download this version again").clicked() {
+                            actions.push(Action::Install(p.id.into()));
+                        }
+                        if ui.button("Uninstall").on_hover_text("Saves are kept in a backup").clicked() {
+                            actions.push(Action::AskUninstall(p.id.into()));
+                        }
+                    }
+                    if ui.button(RichText::new("Remove from list").color(RED)).on_hover_text("Takes this port off the list (installed: it is uninstalled, saves backed up). Settings brings it back.").clicked() {
+                        actions.push(Action::HidePort(p.id.into()));
+                    }
                 });
             });
             ui.add_space(14.0);
