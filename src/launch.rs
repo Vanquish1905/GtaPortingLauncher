@@ -234,7 +234,7 @@ fn is_layer(exe: &Path) -> bool {
     let n = exe.file_stem().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     !n.contains("launcher")
         && !n.contains("setup")
-        && ["larp", "victory", "revictory", "vodka", "bandaid", "xmem", "foxhound", "miranda", "leila", "leonida", "luna", "minixs"].iter().any(|k| n.starts_with(k))
+        && ["larp", "victory", "revictory", "vodka", "bandaid", "xmem", "foxhound", "miranda", "leila", "leonida", "luna", "minixs", "pegasus"].iter().any(|k| n.starts_with(k))
 }
 
 /// Every program in an install (up to four folders deep), launchers first.

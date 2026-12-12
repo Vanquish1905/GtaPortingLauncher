@@ -1,7 +1,7 @@
 //! PortHub's own settings and what it has installed, in
 //! `%LOCALAPPDATA%\PortHub\porthub.json`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -122,6 +122,10 @@ pub struct Config {
     pub profiles: Vec<crate::profiles::Profile>,
     /// Older versions of ports kept for profiles, by `port@tag`.
     pub kept: BTreeMap<String, Installed>,
+    /// Ports the player took off the list (brought back in Settings).
+    pub hidden_ports: BTreeSet<String>,
+    /// How often the activity.wtf ranking is read again, in minutes (0: only when asked).
+    pub ranking_minutes: u32,
 }
 
 impl Default for Config {
@@ -163,6 +167,8 @@ impl Default for Config {
             disabled_mods: vec![],
             profiles: vec![],
             kept: BTreeMap::new(),
+            hidden_ports: BTreeSet::new(),
+            ranking_minutes: 20,
         }
     }
 }

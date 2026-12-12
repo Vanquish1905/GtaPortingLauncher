@@ -83,12 +83,29 @@ archives). It never downloads game files and does not help to get them.
 | Leila | [tshadofr/Leila](https://github.com/tshadofr/Leila) | NVIDIA |
 | VIctory RTX 3050 4 GB | [ImTaneax/VIctory-RTX3050-4gb](https://github.com/ImTaneax/VIctory-RTX3050-4gb) | 4 GB NVIDIA cards and laptops |
 | Gimzzy Larp | [git.gtahub.st/gimzzy/GimzzyLarp](https://git.gtahub.st/gimzzy/GimzzyLarp) | GPL-3.0-or-later; saves in `%APPDATA%\GimzzyLarp` |
+| Larp-Xanvice | [git.gtahub.st/xanvice/Larp-Xanvice](https://git.gtahub.st/xanvice/Larp-Xanvice) | larp build; also opens Xanvice.exe |
+| larp-nerr | [git.gtahub.st/Nerr/larp-nerr](https://git.gtahub.st/Nerr/larp-nerr) | larp build; also opens its Launcher.exe |
+| VIgilante | [git.gtahub.st/johnders/VIgilante](https://git.gtahub.st/johnders/VIgilante) | larp build; also opens vigilante.exe |
+| larp GTX edition | [git.gtahub.st/spoffer/larp-gtx-edition](https://git.gtahub.st/spoffer/larp-gtx-edition) | older NVIDIA GTX cards |
+| PegasusVI | [git.gtahub.st/HellzYeahh/PegasusVI](https://git.gtahub.st/HellzYeahh/PegasusVI) | NVIDIA RTX; portable win64 zip |
 | VIctory xmem | [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) | Linux + AMD only; shown with its install command |
 
 Each project belongs to its authors and is under its own licence. PortHub only links to each
 project's own public page and downloads from there; it does not host, mirror or review them.
 PortHub is not affiliated with them, Rockstar Games, Take-Two or Microsoft. An author who wants
 their project taken off the list can open an issue.
+
+Don't want a port in the list? **Remove from list** on its page (or right-click it in the list) takes it off: it is
+no longer shown or checked for updates. If it was installed, it is uninstalled first (saves made inside it are backed up).
+**Settings > Removed ports** brings it back.
+
+### Live ranking
+
+**Ranking** (top right) shows how the builds rank on [activity.wtf/builds](https://activity.wtf/builds): rank, score,
+average FPS (measured or estimated), stability, fidelity, how far the story gets, and which cards it is for. Sort by
+any of them; **Get it** opens a build PortHub has. Each port's page shows its rank too. PortHub reads the list every
+20 minutes while no game is running; **Settings > Updates** changes that (5 minutes to a day, or only when you press
+**Refresh**). The numbers come from activity.wtf and its players, not from PortHub.
 
 ## Mods and mod menus
 
@@ -136,8 +153,9 @@ The **Saves** page lists save packs other players shared, to try a port at diffe
 `uamo22/gta6-darner-saves` on git.gtahub.st: saves after eight story missions). **Make a test profile** downloads the
 pack's newest files, checks each one against the repository's own hash, and puts them into a new profile with its
 own save, for the port you pick. Play that profile and choose a mission in the game's Load menu. Your shared save is
-not touched; **Make it the shared save** on the Saves page copies a test save over it if you want (the old one is
-backed up first). Packs hold saves only, never game files.
+not touched. To play them in your normal setup instead, **Use as my normal save** makes the pack your shared save, so
+every port and profile on *Shared save* plays it (your old save is backed up first, and **Backups > Restore** brings
+it back). Packs hold saves only, never game files.
 
 ## Getting it
 

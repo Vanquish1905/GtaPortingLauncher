@@ -15,6 +15,7 @@ mod single;
 mod mods;
 mod procs;
 mod profiles;
+mod ranking;
 mod saves;
 mod selfupdate;
 mod storage;
@@ -61,6 +62,8 @@ enum Msg {
     PackInfo(String, Result<testsaves::PackInfo, String>),
     /// A pack downloaded into a profile (the profile, or why not).
     PackDone(Result<Profile, String>),
+    PackShared(Result<String, String>),
+    Ranking(Result<Vec<ranking::Entry>, String>),
 }
 
 /// What a storage task changed, for the settings to follow.
@@ -78,6 +81,7 @@ enum View {
     Mods,
     Saves,
     Settings,
+    Ranking,
 }
 
 #[derive(Clone, Copy)]
@@ -173,6 +177,13 @@ enum Action {
     /// Download a save pack into a new test profile for this port.
     PackProfile(String, String),
     PackPort(String),
+    /// Download a save pack into the shared save (backed up first).
+    PackShared(String),
+    /// Read the activity.wtf ranking again now.
+    RefreshRanking,
+    /// Take a port off the list, or bring it back.
+    HidePort(String),
+    ShowPort(String),
 }
 
 /// The profile being made or changed.
@@ -258,6 +269,11 @@ struct App {
     pack_job: Option<(String, install::Shared)>,
     /// The port a test profile is made for.
     pack_port: String,
+    ranking: Vec<ranking::Entry>,
+    ranking_at: Option<Instant>,
+    ranking_err: Option<String>,
+    ranking_busy: bool,
+    ranking_sort: u8,
 }
 
 fn main() -> eframe::Result {
@@ -372,6 +388,11 @@ impl App {
             packs: HashMap::new(),
             pack_job: None,
             pack_port: String::new(),
+            ranking: vec![],
+            ranking_at: None,
+            ranking_err: None,
+            ranking_busy: false,
+            ranking_sort: 0,
         };
         selfupdate::clean_up();
         let args: Vec<String> = std::env::args().collect();
@@ -447,6 +468,20 @@ impl App {
         });
     }
 
+    fn fetch_ranking(&mut self) {
+        self.ranking_busy = true;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Ranking(ranking::fetch()));
+            ctx.request_repaint();
+        });
+    }
+
+    /// The port's place in the live ranking, if the site lists it.
+    fn rank_of(&self, id: &str) -> Option<&ranking::Entry> {
+        self.ranking.iter().find(|e| e.port == Some(id))
+    }
+
     fn rescan(&mut self) {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -460,7 +495,7 @@ impl App {
     /// Looks for new releases. `asked`: the player pressed a check button
     /// (only then are on-demand hosts contacted).
     fn refresh(&mut self, force: bool, asked: bool) {
-        for p in catalog::all().into_iter().filter(|p| p.launch != Launch::LinuxOnly) {
+        for p in catalog::all().into_iter().filter(|p| p.launch != Launch::LinuxOnly && !self.cfg.hidden_ports.contains(p.id)) {
             if p.on_demand() && !asked {
                 let old = self.cache.entries.get(p.id).map(|(_, l)| l.clone()).unwrap_or_default();
                 let note = format!("Not checked on its own: press \"Update ports\" to look on {}.", p.host_name());
@@ -618,6 +653,25 @@ impl App {
         while let Ok(m) = self.rx.try_recv() {
             memo::clear();
             match m {
+                Msg::PackShared(r) => {
+                    self.pack_job = None;
+                    self.snap_stale = true;
+                    match r {
+                        Ok(m) => self.say(m, GREEN),
+                        Err(e) => self.say(format!("The test saves were not put in: {e}"), RED),
+                    }
+                }
+                Msg::Ranking(r) => {
+                    self.ranking_busy = false;
+                    self.ranking_at = Some(Instant::now());
+                    match r {
+                        Ok(list) => {
+                            self.ranking = list;
+                            self.ranking_err = None;
+                        }
+                        Err(e) => self.ranking_err = Some(e),
+                    }
+                }
                 Msg::PackInfo(id, r) => {
                     self.packs.insert(id, r);
                 }
@@ -860,6 +914,14 @@ impl App {
         // While a game runs PortHub stays quiet, so it takes nothing from it.
         if self.running.is_none() {
             self.watch_downloads();
+            // The live ranking, read again every few minutes (the player chooses how often).
+            let due = match self.ranking_at {
+                None => true,
+                Some(at) => self.cfg.ranking_minutes > 0 && at.elapsed() > Duration::from_secs(self.cfg.ranking_minutes as u64 * 60),
+            };
+            if due && !self.ranking_busy {
+                self.fetch_ranking();
+            }
         }
         if self.last_request.elapsed() >= Duration::from_secs(1) {
             self.last_request = Instant::now();
@@ -1192,14 +1254,18 @@ impl App {
                 if self.cfg.installed.contains_key(&id) {
                     self.uninstall(&id);
                 }
-                self.cfg.custom_ports.retain(|c| c.id != id);
-                catalog::set_custom(&self.cfg.custom_ports);
+                if catalog::find(&id).is_some_and(|p| p.custom) {
+                    self.cfg.custom_ports.retain(|c| c.id != id);
+                    catalog::set_custom(&self.cfg.custom_ports);
+                } else {
+                    self.cfg.hidden_ports.insert(id.clone());
+                }
                 self.rel.remove(&id);
                 if self.cfg.selected == id {
-                    self.cfg.selected = catalog::all()[0].id.into();
+                    self.cfg.selected = self.first_visible();
                 }
                 self.cfg.save();
-                self.say("Port removed from the list.", DIM);
+                self.say("Port removed from the list. Settings > Removed ports brings a built-in one back.", DIM);
             }
             Action::Shortcut(id) => match shortcut(&id) {
                 Ok(at) => self.say(format!("Shortcut made: {}", at.display()), GREEN),
@@ -1356,6 +1422,56 @@ impl App {
                 });
             }
             Action::PackPort(port) => self.pack_port = port,
+            Action::RefreshRanking => {
+                if !self.ranking_busy {
+                    self.fetch_ranking();
+                }
+            }
+            Action::HidePort(id) => {
+                // Added by the player, or installed: ask first (it is uninstalled).
+                if catalog::find(&id).is_some_and(|p| p.custom) || self.cfg.installed.contains_key(&id) || self.jobs.contains_key(&id) {
+                    self.confirm_remove_port = Some(id);
+                } else {
+                    self.cfg.hidden_ports.insert(id.clone());
+                    if self.cfg.selected == id {
+                        self.cfg.selected = self.first_visible();
+                    }
+                    self.cfg.save();
+                    let name = catalog::find(&id).map_or("The port", |p| p.name);
+                    self.say(format!("{name} is off the list. Settings > Removed ports brings it back."), DIM);
+                }
+            }
+            Action::ShowPort(id) => {
+                self.cfg.hidden_ports.remove(&id);
+                self.cfg.save();
+            }
+            Action::PackShared(id) => {
+                let (Some(pack), Some(Ok(info))) = (testsaves::get(&id), self.packs.get(&id).cloned()) else { return };
+                if self.pack_job.is_some() {
+                    return;
+                }
+                if self.running.is_some() {
+                    self.say("Close the game first: its save is in use.", YELLOW);
+                    return;
+                }
+                let cfg = self.cfg.clone();
+                let progress: install::Shared = Default::default();
+                self.pack_job = Some((id.clone(), progress.clone()));
+                let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+                std::thread::spawn(move || {
+                    let tmp = cfg.saves_dir().join("pack-download").join(saves::TITLE);
+                    let _ = std::fs::remove_dir_all(tmp.parent().unwrap());
+                    let library = saves::library(&cfg);
+                    let r = testsaves::fetch_into(pack, &info, &tmp, Some(&library), &progress)
+                        .and_then(|()| saves::into_library(&cfg, &tmp, &format!("test saves ({})", pack.name)))
+                        .map(|()| {
+"The test saves are now your shared save: every port starts with them, pick a mission in the game's Load menu. Your old save is in Backups (Saves page).".to_string()
+                        });
+                    let _ = std::fs::remove_dir_all(tmp.parent().unwrap());
+                    let _ = tx.send(Msg::PackShared(r));
+                    ctx.request_repaint();
+                });
+            }
             Action::PackProfile(id, port) => {
                 let (Some(pack), Some(Ok(info))) = (testsaves::get(&id), self.packs.get(&id).cloned()) else { return };
                 if self.pack_job.is_some() {
@@ -1860,6 +1976,7 @@ impl eframe::App for App {
                     View::Mods => self.mods_view(ui, &mut actions),
                     View::Saves => self.saves_view(ui, &mut actions),
                     View::Settings => self.settings_view(ui, &mut actions),
+                    View::Ranking => self.ranking_view(ui, &mut actions),
                 });
             });
 
@@ -2036,6 +2153,11 @@ impl App {
                 {
                     actions.push(Action::Refresh);
                 }
+                let on = self.view == View::Ranking;
+                let rb = egui::Button::new(RichText::new("📈  Ranking").color(if on { Color32::WHITE } else { TEXT })).fill(if on { PINK } else { CARD });
+                if ui.add(rb).on_hover_text("Every build ranked live by activity.wtf: score, average FPS, stability").clicked() {
+                    actions.push(Action::View(if on { View::Projects } else { View::Ranking }));
+                }
                 if let Some(j) = &self.self_job {
                     let g = j.lock().map(|g| g.clone()).unwrap_or_default();
                     let pct = if g.total > 0 { g.done * 100 / g.total } else { 0 };
@@ -2169,7 +2291,7 @@ impl App {
         let best = self.best();
         let bottom = 44.0;
         egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - bottom).show(ui, |ui| {
-            let all = catalog::all();
+            let all: Vec<&Project> = catalog::all().into_iter().filter(|p| !self.cfg.hidden_ports.contains(p.id)).collect();
             let groups: [(&str, Vec<&Project>); 3] = [
                 ("INSTALLED", all.iter().copied().filter(|p| self.cfg.installed.contains_key(p.id)).collect()),
                 ("AVAILABLE", all.iter().copied().filter(|p| !self.cfg.installed.contains_key(p.id) && p.launch != Launch::LinuxOnly).collect()),
@@ -2244,6 +2366,164 @@ impl App {
             actions.push(Action::Select(p.id.into()));
             actions.push(Action::View(View::Projects));
         }
+        resp.on_hover_text("Right-click for more").context_menu(|ui| {
+            if ui.button("Open").clicked() {
+                actions.push(Action::Select(p.id.into()));
+                actions.push(Action::View(View::Projects));
+                ui.close();
+            }
+            if ui.button(RichText::new("Remove from list").color(RED)).clicked() {
+                actions.push(Action::HidePort(p.id.into()));
+                ui.close();
+            }
+        });
+    }
+
+    /// The first port still on the list.
+    fn first_visible(&self) -> String {
+        catalog::all().into_iter().find(|p| !self.cfg.hidden_ports.contains(p.id)).unwrap_or(catalog::all()[0]).id.to_string()
+    }
+
+    /// Every build activity.wtf ranks, live: score, average FPS, stability.
+    fn ranking_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("LIVE RANKING").font(heading(26.0)).color(TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add_enabled(!self.ranking_busy, egui::Button::new(if self.ranking_busy { "⟳  Reading…" } else { "⟳  Refresh" })).clicked() {
+                    actions.push(Action::RefreshRanking);
+                }
+                let every = if self.cfg.ranking_minutes == 0 { "only when you refresh".to_string() } else { format!("every {} min", self.cfg.ranking_minutes) };
+                let when = self.ranking_at.map_or("not read yet".to_string(), |t| {
+                    let m = t.elapsed().as_secs() / 60;
+                    if m == 0 { "read just now".into() } else { format!("read {m} min ago") }
+                });
+                ui.label(RichText::new(format!("{when} · updates {every} (Settings)")).color(DIM).size(12.0));
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Scores, FPS and ratings as").color(DIM).size(12.5));
+            ui.hyperlink_to(RichText::new("activity.wtf").size(12.5), ranking::PAGE);
+            ui.label(
+                RichText::new("publishes them. A measured FPS comes from its own test PC; the others are estimates or testers' numbers.")
+                    .color(DIM)
+                    .size(12.5),
+            );
+        });
+        ui.add_space(8.0);
+        if let Some(e) = &self.ranking_err {
+            ui.label(RichText::new(format!("Could not read the ranking: {e}")).color(if self.ranking.is_empty() { RED } else { YELLOW }));
+        }
+        if self.ranking.is_empty() {
+            if self.ranking_busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Reading activity.wtf…");
+                });
+            }
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Sort by").color(DIM));
+            for (i, l) in ["Rank", "FPS", "Stability", "Fidelity"].iter().enumerate() {
+                if chip(ui, l, self.ranking_sort == i as u8, true).clicked() {
+                    self.ranking_sort = i as u8;
+                }
+            }
+        });
+        ui.add_space(6.0);
+        let mut list: Vec<&ranking::Entry> = self.ranking.iter().collect();
+        let key = |v: Option<f64>| -(v.unwrap_or(-1.0) * 100.0) as i64;
+        match self.ranking_sort {
+            1 => list.sort_by_key(|e| key(e.fps)),
+            2 => list.sort_by_key(|e| key(e.stability)),
+            3 => list.sort_by_key(|e| key(e.fidelity)),
+            _ => {}
+        }
+        let top = list.iter().filter_map(|e| e.fps).fold(1.0f64, f64::max);
+        for e in list {
+            card(CARD).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let rank_color = match e.rank {
+                        1 => ORANGE,
+                        2 | 3 => PINK,
+                        _ => DIM,
+                    };
+                    ui.add_sized(vec2(44.0, 30.0), egui::Label::new(RichText::new(format!("#{}", e.rank)).font(heading(22.0)).color(rank_color)));
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            if e.repo.is_empty() || e.repo.contains('?') {
+                                ui.label(RichText::new(&e.name).font(heading(17.0)).color(TEXT));
+                            } else {
+                                ui.hyperlink_to(RichText::new(&e.name).font(heading(17.0)).color(TEXT), format!("https://{}", e.repo));
+                            }
+                            if !e.author.is_empty() {
+                                ui.label(RichText::new(format!("by {}", e.author)).color(DIM).size(12.0));
+                            }
+                            if !e.status.is_empty() {
+                                pill(ui, &e.status.to_uppercase(), if e.status == "Playable" { GREEN } else { YELLOW });
+                            }
+                            for v in &e.vendors {
+                                pill(ui, &v.to_uppercase(), if v == "nvidia" { GREEN } else if v == "amd" { RED } else { DIM });
+                            }
+                            if e.os == "linux" {
+                                pill(ui, "LINUX", TEAL);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 14.0;
+                            let score = e.score.map_or("–".to_string(), |s| format!("{s:.0}"));
+                            let delta = e.delta.filter(|d| d.abs() >= 0.5).map_or(String::new(), |d| format!(" ({d:+.0})"));
+                            ui.label(RichText::new(format!("Score {score}{delta}")).strong().color(TEXT))
+                                .on_hover_text(if e.confidence.is_empty() { "activity.wtf's score".to_string() } else { format!("activity.wtf's score, {} confidence", e.confidence) });
+                            let fps = e.fps.map_or("–".to_string(), |f| format!("{f:.1} FPS"));
+                            let r = ui.label(RichText::new(fps).strong().color(if e.fps_measured { GREEN } else { YELLOW }));
+                            r.on_hover_text(if e.fps_measured { format!("Measured on activity.wtf's test PC ({})", e.fps_gpu) } else { "Estimated or reported, not measured on the site's test PC".to_string() });
+                            if let Some(f) = e.fps {
+                                let (rect, _) = ui.allocate_exact_size(vec2(90.0, 6.0), Sense::hover());
+                                ui.painter().rect_filled(rect, CornerRadius::same(3), BG);
+                                let w = (f / top).clamp(0.0, 1.0) as f32 * rect.width();
+                                ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, vec2(w, rect.height())), CornerRadius::same(3), PINK);
+                            }
+                            let pct = |v: Option<f64>| v.map_or("–".to_string(), |v| format!("{v:.0}%"));
+                            ui.label(RichText::new(format!("Stability {}", pct(e.stability))).color(DIM));
+                            ui.label(RichText::new(format!("Fidelity {}", pct(e.fidelity))).color(DIM));
+                            if e.story.is_some() {
+                                ui.label(RichText::new(format!("Story {}", pct(e.story))).color(DIM));
+                            }
+                            if !e.render.is_empty() {
+                                ui.label(RichText::new(format!("Renders {}", e.render)).color(DIM));
+                            }
+                        });
+                        if !e.summary.is_empty() {
+                            ui.label(RichText::new(&e.summary).color(DIM).size(12.0));
+                        }
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| match e.port {
+                        Some(id) => {
+                            let installed = self.cfg.installed.contains_key(id);
+                            let hidden = self.cfg.hidden_ports.contains(id);
+                            if hidden {
+                                if ui.button("Bring back").on_hover_text("You took it off the list").clicked() {
+                                    actions.push(Action::ShowPort(id.into()));
+                                }
+                            } else if ui.button(if installed { "Open" } else { "Get it" }).clicked() {
+                                actions.push(Action::Select(id.into()));
+                                actions.push(Action::View(View::Projects));
+                            }
+                            if installed {
+                                pill(ui, "INSTALLED", GREEN);
+                            }
+                        }
+                        None => {
+                            ui.label(RichText::new("not in PortHub").color(DIM).size(12.0))
+                                .on_hover_text("No release PortHub can install (private, source only, or taken down), or not added yet");
+                        }
+                    });
+                });
+            });
+            ui.add_space(6.0);
+        }
     }
 
     fn detail(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -2291,6 +2571,16 @@ impl App {
                     pill(ui, "ADDED BY YOU", TEAL);
                 } else if p.is_manual() {
                     pill(ui, "ZIP ONLY", TEAL);
+                }
+                if let Some(e) = self.rank_of(p.id) {
+                    let fps = e.fps.map_or(String::new(), |f| format!(" · {f:.1} FPS"));
+                    if pill(ui, &format!("#{} ON ACTIVITY.WTF{fps}", e.rank), Color32::from_rgb(170, 140, 255))
+                        .on_hover_text(format!("Score {} · {}\nClick for the full ranking", e.score.map_or("–".into(), |s| format!("{s:.0}")), e.summary))
+                        .interact(Sense::click())
+                        .clicked()
+                    {
+                        actions.push(Action::View(View::Ranking));
+                    }
                 }
             });
             ui.add_space(6.0);
@@ -2492,8 +2782,8 @@ impl App {
                                 actions.push(Action::Install(p.id.into()));
                             }
                         }
-                        if p.custom && ui.button(RichText::new("Remove port").color(RED)).clicked() {
-                            actions.push(Action::AskRemovePort(p.id.into()));
+                        if ui.button(RichText::new("Remove from list").color(RED)).on_hover_text("Takes this port off the list (installed: it is uninstalled, saves backed up). Settings brings it back.").clicked() {
+                            actions.push(Action::HidePort(p.id.into()));
                         }
                     });
                 });
@@ -3141,6 +3431,32 @@ impl App {
                     }
                 });
                 ui.add_space(14.0);
+                if !self.cfg.hidden_ports.is_empty() {
+                    card(CARD).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        section(ui, "REMOVED PORTS");
+                        ui.label(RichText::new("Ports you took off the list. They are not checked for updates until they are back.").color(DIM).size(12.5));
+                        let mut back = None;
+                        for id in &self.cfg.hidden_ports {
+                            let name = catalog::find(id).map_or(id.as_str(), |p| p.name);
+                            ui.horizontal(|ui| {
+                                ui.label(name);
+                                if ui.small_button("Bring back").clicked() {
+                                    back = Some(id.clone());
+                                }
+                            });
+                        }
+                        if let Some(id) = back {
+                            actions.push(Action::ShowPort(id));
+                        }
+                        if ui.button("Bring all back").clicked() {
+                            for id in self.cfg.hidden_ports.clone() {
+                                actions.push(Action::ShowPort(id));
+                            }
+                        }
+                    });
+                    ui.add_space(14.0);
+                }
                 card(CARD).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     section(ui, "UPDATES");
@@ -3153,6 +3469,20 @@ impl App {
                                 changed |= ui.selectable_value(&mut self.cfg.check_every_hours, h, label(h)).changed();
                             }
                         });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Read the live ranking (activity.wtf)");
+                        let label = |m: u32| if m == 0 { "Only when I refresh".to_string() } else { format!("Every {m} minutes") };
+                        egui::ComboBox::from_id_salt("rank_every").selected_text(label(self.cfg.ranking_minutes)).show_ui(ui, |ui| {
+                            for m in [5, 10, 15, 20, 30, 45, 60, 120, 0] {
+                                changed |= ui.selectable_value(&mut self.cfg.ranking_minutes, m, label(m)).changed();
+                            }
+                        });
+                        let mut m = self.cfg.ranking_minutes;
+                        if ui.add(egui::DragValue::new(&mut m).range(0..=1440).suffix(" min")).on_hover_text("Any interval; 0 = only when you refresh").changed() {
+                            self.cfg.ranking_minutes = m;
+                            changed = true;
+                        }
                     });
                     changed |= ui.checkbox(&mut self.cfg.check_self_on_start, "Look for a newer PortHub at start").changed();
                     changed |= ui
@@ -4192,7 +4522,7 @@ impl App {
             ui.set_width(ui.available_width());
             section(ui, "TEST SAVES");
             ui.label(
-                RichText::new("Saves other players shared, to try a port at different points of the story. They go into a profile of their own: your save stays as it is.")
+                RichText::new("Saves other players shared, to try a port at different points of the story. Try them in a test profile of their own, or make them your normal save (yours is backed up first).")
                     .color(DIM)
                     .size(12.5),
             );
@@ -4260,10 +4590,69 @@ impl App {
                                     actions.push(Action::PackProfile(pack.id.into(), cur.id.into()));
                                 }
                             });
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button("📥  Use as my normal save")
+                                    .on_hover_text("Puts these saves into your shared save, which every port and profile on \"Shared save\" plays. Your current save is backed up first (Saves > Backups > Restore brings it back).")
+                                    .clicked()
+                                {
+                                    actions.push(Action::PackShared(pack.id.into()));
+                                }
+                                ui.label(RichText::new("for every port, with a backup of your save first").color(DIM).size(12.0));
+                            });
                         }
                     }
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod icon_file {
+    /// Writes `assets/porthub.ico` (the exe's icon) from the same drawing as
+    /// the window icon. Run with `cargo test write_icon -- --ignored`.
+    #[test]
+    #[ignore]
+    fn write_icon() {
+        let sizes = [16u32, 20, 24, 32, 40, 48, 64, 128, 256];
+        let mut images: Vec<Vec<u8>> = vec![];
+        for &n in &sizes {
+            let rgba = super::icon_rgba(n);
+            let mut bmp = vec![];
+            // BITMAPINFOHEADER: the height counts the colour rows and the mask's.
+            for v in [40u32, n, n * 2] {
+                bmp.extend_from_slice(&v.to_le_bytes());
+            }
+            bmp.extend_from_slice(&1u16.to_le_bytes());
+            bmp.extend_from_slice(&32u16.to_le_bytes());
+            bmp.extend_from_slice(&[0u8; 24]);
+            for y in (0..n).rev() {
+                for x in 0..n {
+                    let i = ((y * n + x) * 4) as usize;
+                    bmp.extend_from_slice(&[rgba[i + 2], rgba[i + 1], rgba[i], rgba[i + 3]]);
+                }
+            }
+            // The AND mask (all see-through by alpha): rows padded to 4 bytes.
+            let row = n.div_ceil(32) * 4;
+            bmp.extend(std::iter::repeat_n(0u8, (row * n) as usize));
+            images.push(bmp);
+        }
+        let mut ico = vec![0u8, 0, 1, 0];
+        ico.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
+        let mut offset = 6 + 16 * sizes.len() as u32;
+        for (i, &n) in sizes.iter().enumerate() {
+            let b = if n >= 256 { 0 } else { n as u8 };
+            ico.extend_from_slice(&[b, b, 0, 0]);
+            ico.extend_from_slice(&1u16.to_le_bytes());
+            ico.extend_from_slice(&32u16.to_le_bytes());
+            ico.extend_from_slice(&(images[i].len() as u32).to_le_bytes());
+            ico.extend_from_slice(&offset.to_le_bytes());
+            offset += images[i].len() as u32;
+        }
+        for img in images {
+            ico.extend(img);
+        }
+        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/porthub.ico"), ico).unwrap();
     }
 }

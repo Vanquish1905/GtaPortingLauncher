@@ -57,8 +57,13 @@ opening an issue.
 ## Shared saves
 
 Save packs on the Saves page are saves other players chose to publish. PortHub downloads them from the pack's own
-repository on request, only into a profile of their own, and never includes or downloads game files. A pack's
+repository on request, into a profile of their own or, if you ask, into your shared save (after backing yours up), and never includes or downloads game files. A pack's
 author can ask for it to be removed from PortHub's list by opening an issue.
+
+## Ranking data
+
+The Ranking page shows data read from activity.wtf's public build list. The ranks, scores, frame rates and notes are
+that site's and its players', not PortHub's; PortHub shows them as they are and does not check them.
 
 ## Trademarks
 
