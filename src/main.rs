@@ -930,6 +930,7 @@ impl App {
             let id = id.clone();
             self.running = None;
             self.play_since = None;
+            self.update_presence();
             let st = self.cfg.stats.entry(id.clone()).or_default();
             st.seconds += secs;
             st.last = config::now();
@@ -1914,6 +1915,8 @@ impl App {
                 self.handoff = None;
                 procs::background(true);
                 self.running_profile = profile.as_ref().map(|pr| (pr.id.clone(), inst.clone()));
+                // Now, not at the next frame: a minimised window may not draw one.
+                self.update_presence();
                 self.cfg.stats.entry(id.into()).or_default().launches += 1;
                 self.cfg.save();
                 let what = profile.as_ref().map_or(p.name.to_string(), |pr| format!("{} ({})", pr.name, p.name));
