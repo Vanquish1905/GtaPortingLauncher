@@ -136,8 +136,24 @@ impl Entry {
         if self.kind == "github" && host != "github.com" {
             return None;
         }
+        if !public_host(host) {
+            return None;
+        }
         Some((host.to_ascii_lowercase(), owner.to_string(), repo.to_string()))
     }
+}
+
+/// A domain on the internet: not an IP address, not this PC or the home
+/// network (`localhost`, `router.lan`...), so a listing can't point PortHub at them.
+fn public_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    let tld = h.rsplit('.').next().unwrap_or("");
+    let local = ["localhost", "local", "lan", "home", "internal", "intranet", "corp", "localdomain", "home.arpa", "arpa"];
+    h.contains('.')
+        && tld.len() >= 2
+        && tld.chars().all(|c| c.is_ascii_alphabetic())
+        && !local.contains(&tld)
+        && h.split('.').all(|l| !l.is_empty() && !l.starts_with('-') && !l.ends_with('-'))
 }
 
 pub fn fetch() -> Result<Vec<Entry>, String> {
@@ -187,12 +203,21 @@ mod tests {
             {"id":"xmem2","name":"x","rank":4,"os":"linux","repo":{"key":"github.com/a/b","kind":"github","unavailableStatus":null},"removedAt":null},
             {"id":"..","name":"dots","rank":6,"os":"windows","repo":{"key":"github.com/a/b","kind":"github","unavailableStatus":null},"removedAt":null},
             {"id":"ok-id","name":"dots2","rank":7,"os":"windows","repo":{"key":"github.com/../b","kind":"github","unavailableStatus":null},"removedAt":null},
+            {"id":"lan","name":"lan","rank":8,"os":"windows","repo":{"key":"192.168.1.1/a/b","kind":"gitea","unavailableStatus":null},"removedAt":null},
+            {"id":"lan2","name":"lan2","rank":9,"os":"windows","repo":{"key":"router.lan/a/b","kind":"gitea","unavailableStatus":null},"removedAt":null},
+            {"id":"gh","name":"gh","rank":10,"os":"windows","repo":{"key":"git.gtahub.st/a/b","kind":"gitea","unavailableStatus":null},"removedAt":null},
             {"id":"vodka","name":"vodka","rank":5,"repo":{"key":"github.com/skuza-oss/vodka","kind":"github","unavailableStatus":null},"removedAt":null}
             ]}"#,
         )
         .unwrap();
         let l = parse(&v);
         let add: Vec<_> = l.iter().filter_map(|e| e.addable()).collect();
-        assert_eq!(add, vec![("github.com".to_string(), "ka1qux".to_string(), "clancy-larp".to_string())]);
+        assert_eq!(
+            add,
+            vec![
+                ("github.com".to_string(), "ka1qux".to_string(), "clancy-larp".to_string()),
+                ("git.gtahub.st".to_string(), "a".to_string(), "b".to_string()),
+            ]
+        );
     }
 }
