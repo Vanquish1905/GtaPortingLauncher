@@ -418,6 +418,8 @@ fn unpack(part: &Path, name: &str, out: &Path) -> Result<(), String> {
         let mut zip = zip::ZipArchive::new(f).map_err(|e| format!("{name} is not a readable zip: {e}"))?;
         if zip.file_names().any(|n| n.is_ok_and(|n| install::is_game_file(&n))) {
             Err(install::GAME_FILES.to_string())
+        } else if install::too_big(&mut zip) {
+            Err(install::TOO_BIG.to_string())
         } else {
             zip.extract(out).map_err(|e| format!("Unpacking {name} failed: {e}"))
         }

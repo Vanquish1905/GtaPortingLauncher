@@ -217,6 +217,24 @@ pub fn holds_game_files(dir: &Path) -> bool {
     walk(dir, 0)
 }
 
+/// The most a zip may unpack to. Its files can't be bigger than they say
+/// (the unzipper checks), so this stops a small "zip bomb" filling the disk.
+pub const MAX_UNPACKED: u64 = 32 << 30;
+
+/// Whether a zip says it unpacks to more than [`MAX_UNPACKED`].
+pub fn too_big<R: std::io::Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>) -> bool {
+    let mut total = 0u64;
+    for i in 0..zip.len() {
+        match zip.by_index_raw(i) {
+            Ok(f) => total = total.saturating_add(f.size()),
+            Err(_) => return true,
+        }
+    }
+    total > MAX_UNPACKED
+}
+
+pub const TOO_BIG: &str = "This archive would unpack to more than 32 GB: no port is that big, so PortHub left it alone.";
+
 pub const GAME_FILES: &str = "This file holds game files (game_scarlett_master.exe or .rpf archives). \
 PortHub only sets up ports; the game must come from your own legal dump. Nothing was installed.";
 
@@ -257,6 +275,9 @@ pub fn install_file(
         };
         if zip.file_names().any(|n| n.is_ok_and(|n| is_game_file(&n))) {
             return fail(GAME_FILES.into());
+        }
+        if too_big(&mut zip) {
+            return fail(TOO_BIG.into());
         }
         if let Err(e) = zip.extract(&staging) {
             return fail(format!("Unpacking failed: {e}"));
@@ -426,6 +447,32 @@ pub fn package_root(dir: &Path, p: &Project) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn zip_bombs_are_refused() {
+        use std::io::Write;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            for i in 0..9 {
+                w.start_file(format!("f{i}.bin"), zip::write::SimpleFileOptions::default()).unwrap();
+                w.write_all(b"x").unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let mut bytes = buf.into_inner();
+        let small = zip::ZipArchive::new(std::io::Cursor::new(bytes.clone())).map(|mut z| super::too_big(&mut z)).unwrap();
+        assert!(!small);
+        // Each file now says it unpacks to almost 4 GB: 36 GB in all.
+        let mut i = 0;
+        while let Some(at) = bytes[i..].windows(4).position(|w| w == b"PK\x01\x02") {
+            let at = i + at;
+            bytes[at + 24..at + 28].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+            i = at + 4;
+        }
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        assert!(super::too_big(&mut z));
+    }
+
     #[test]
     fn release_names_never_leave_the_folder() {
         for bad in ["..", ".", "", "../x", "..\\x", "/etc", ".hidden"] {
