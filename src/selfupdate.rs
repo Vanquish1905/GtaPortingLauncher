@@ -29,6 +29,15 @@ pub fn clean_up() {
 
 pub fn download_and_restart(u: &SelfUpdate, progress: &Shared) -> Result<(), String> {
     let (exe, new, old) = paths()?;
+    // Only PortHub's own release file, and only with GitHub's checksum: this
+    // replaces the program itself.
+    let from = format!("https://github.com/{}/releases/download/", github::SELF_REPO);
+    if !u.asset.browser_download_url.starts_with(&from) {
+        return Err("The update does not come from PortHub's own releases. Nothing was changed.".into());
+    }
+    let Some(want) = u.asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).map(str::to_string) else {
+        return Err("GitHub gave no checksum for the update, so it can't be checked. Nothing was changed.".into());
+    };
     let mut resp = github::get(&u.asset.browser_download_url, None).map_err(|e| format!("Download failed: {e}"))?;
     let mut reader = resp.body_mut().as_reader();
     let mut out = std::fs::File::create(&new).map_err(|e| format!("Could not write beside PortHub ({e}). Is its folder read-only?"))?;
@@ -52,7 +61,7 @@ pub fn download_and_restart(u: &SelfUpdate, progress: &Shared) -> Result<(), Str
     drop(out);
     let sha = hex::encode(h.finalize());
     let ok_size = u.asset.size == 0 || done == u.asset.size;
-    let ok_hash = u.asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).is_none_or(|d| d.eq_ignore_ascii_case(&sha));
+    let ok_hash = want.eq_ignore_ascii_case(&sha);
     if !ok_size || !ok_hash {
         let _ = std::fs::remove_file(&new);
         return Err("The new PortHub.exe did not match GitHub's copy. Nothing was changed.".into());
