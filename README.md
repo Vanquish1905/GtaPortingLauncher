@@ -191,6 +191,11 @@ cargo build --release --target x86_64-pc-windows-gnu      # from Linux, with min
 `cargo test` runs the checks of the release-file picker; `cargo test -- --ignored` also installs
 and updates a real Darner release into a temporary folder.
 
+## Contributors
+
+- [Vanquish1905](https://github.com/Vanquish1905): creator and maintainer
+- Claude (Anthropic): contributor
+
 ## Licence and legal
 
 PortHub's own code is under the [MIT licence](LICENSE). The ports it installs are not part of
