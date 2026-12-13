@@ -263,7 +263,15 @@ pub fn now() -> u64 {
 
 impl Config {
     pub fn load() -> Self {
-        let c: Self = std::fs::read_to_string(file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let c: Self = match std::fs::read_to_string(file()) {
+            Ok(s) => serde_json::from_str(&s).unwrap_or_else(|_| {
+                // Unreadable (edited by hand, or from a newer PortHub): keep it
+                // aside rather than overwrite it with defaults at the next save.
+                let _ = std::fs::copy(file(), file().with_extension(format!("json.unreadable-{}", now())));
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        };
         set_ports_root(c.ports_root.clone());
         crate::catalog::set_custom(&c.custom_ports);
         crate::catalog::set_site(&c.site_ports);
@@ -328,3 +336,23 @@ pub fn default_downloads() -> PathBuf {
 /// Tests that point `LOCALAPPDATA` somewhere take turns.
 #[cfg(test)]
 pub static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unreadable_config_is_kept_aside() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("porthub-badcfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("PortHub")).unwrap();
+        std::fs::write(home.join("PortHub").join("porthub.json"), "{\"installed\": 5,").unwrap();
+        unsafe { std::env::set_var("LOCALAPPDATA", &home) };
+        let c = Config::load();
+        assert!(c.installed.is_empty());
+        let kept = std::fs::read_dir(home.join("PortHub")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("unreadable"));
+        assert!(kept);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
