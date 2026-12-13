@@ -144,6 +144,10 @@ pub struct Config {
     pub ranking_minutes: u32,
     /// Builds new on activity.wtf go into the list by themselves.
     pub auto_add_builds: bool,
+    /// Show what is being played on the Discord profile.
+    pub discord_presence: bool,
+    /// Another Discord application to show up as (empty: PortHub's own).
+    pub discord_app_id: String,
     pub site_ports: Vec<SitePort>,
 }
 
@@ -189,6 +193,8 @@ impl Default for Config {
             hidden_ports: BTreeSet::new(),
             ranking_minutes: 20,
             auto_add_builds: true,
+            discord_presence: true,
+            discord_app_id: String::new(),
             site_ports: Vec::new(),
         }
     }

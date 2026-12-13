@@ -114,6 +114,17 @@ newest release and finds what to start; if it doesn't start, choose the program 
 shared only as a chat or file-host link can't be added this way. **Remove from list** takes one off for good, and
 **Settings > Updates** turns adding off.
 
+### Discord
+
+PortHub shows what you play on your Discord profile ("In the launcher", or "Playing LarpCity" with how long, and
+the Series X/S or profile you play as). It talks only to the Discord app on your PC, through its local pipe; nothing
+else is sent anywhere. It is on by default; **Settings > Playing > Show what I play on Discord** turns it off.
+
+It shows up as a Discord application: create one on [discord.com/developers](https://discord.com/developers/applications)
+(name it *PortHub*, and under Rich Presence > Art Assets upload `assets/porthub.ico` as a PNG named `porthub`), then put
+its Application ID in the repository's Actions variable `DISCORD_APP_ID` so every build uses it. Until then, the
+setting asks for an ID.
+
 ## Mods and mod menus
 
 The **Mods** tab lists a few mods and menus that PortHub can download and set up for you. Download a mod once, switch

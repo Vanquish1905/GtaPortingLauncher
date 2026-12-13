@@ -22,6 +22,8 @@ jobs:
         env:
           # PortHub compares this with the release's to offer "Update PortHub".
           PORTHUB_BUILD: ${{ github.run_number }}
+          # The Discord application PortHub shows up as (Settings > Variables > Actions).
+          PORTHUB_DISCORD_ID: ${{ vars.DISCORD_APP_ID }}
         run: cargo build --release
       - name: Rename
         shell: pwsh

@@ -9,6 +9,7 @@ mod game;
 mod github;
 mod install;
 mod launch;
+mod discord;
 mod dpi;
 mod memo;
 mod single;
@@ -254,6 +255,9 @@ struct App {
     mod_jobs: HashMap<String, install::Shared>,
     /// The profile being played, and the install it plays.
     running_profile: Option<(String, Installed)>,
+    /// When the game started, for Discord's timer.
+    play_since: Option<u64>,
+    discord: discord::Discord,
     draft: Option<ProfileDraft>,
     /// A profile to start once its port version is downloaded.
     pending_play: Option<String>,
@@ -378,6 +382,8 @@ impl App {
             mod_rel: HashMap::new(),
             mod_jobs: HashMap::new(),
             running_profile: None,
+            play_since: None,
+            discord: discord::Discord::start(),
             draft: None,
             pending_play: None,
             mod_filter: 0,
@@ -511,6 +517,47 @@ impl App {
         self.cfg.save();
         self.say(format!("New on activity.wtf, added to your list: {}", added.join(", ")), GREEN);
         self.refresh(false, false);
+    }
+
+    /// The Discord application to show up as: the player's own, else PortHub's.
+    fn discord_id(&self) -> String {
+        let own = self.cfg.discord_app_id.trim();
+        if own.is_empty() { discord::BUILT_IN_ID.to_string() } else { own.to_string() }
+    }
+
+    /// Tells Discord what is going on (only changes are sent).
+    fn update_presence(&mut self) {
+        if !self.cfg.discord_presence {
+            self.discord.set("", None);
+            return;
+        }
+        let presence = match &self.running {
+            Some((id, _, _)) => {
+                let name = catalog::find(id).map_or("a port", |p| p.name);
+                let profile = self.running_profile.as_ref().and_then(|(pid, _)| self.cfg.profiles.iter().find(|x| &x.id == pid)).map(|x| x.name.clone());
+                let console = catalog::find(id).map(|p| if self.console_for(p) == Console::SeriesS { "Series S" } else { "Series X" });
+                let state = match (profile, console) {
+                    (Some(pr), _) => format!("Profile: {pr}"),
+                    (None, Some(c)) => format!("As Xbox {c}"),
+                    _ => String::new(),
+                };
+                discord::Presence { details: format!("Playing {name}"), state, since: self.play_since }
+            }
+            None => {
+                let n = self.cfg.installed.len();
+                discord::Presence {
+                    details: "In the launcher".into(),
+                    state: match n {
+                        0 => "Picking a port".into(),
+                        1 => "1 port installed".into(),
+                        n => format!("{n} ports installed"),
+                    },
+                    since: None,
+                }
+            }
+        };
+        let id = self.discord_id();
+        self.discord.set(&id, Some(presence));
     }
 
     /// The port's place in the live ranking, if the site lists it.
@@ -881,6 +928,7 @@ impl App {
             let mut msg = msg;
             let id = id.clone();
             self.running = None;
+            self.play_since = None;
             let st = self.cfg.stats.entry(id.clone()).or_default();
             st.seconds += secs;
             st.last = config::now();
@@ -1861,6 +1909,7 @@ impl App {
         match launch::plan(p, &inst.dir, &exe, series_s, self.cfg.skip_intro, own_launcher, custom).and_then(|pl| launch::start(&pl)) {
             Ok(child) => {
                 self.running = Some((id.into(), child, Instant::now()));
+                self.play_since = Some(discord::now());
                 self.handoff = None;
                 procs::background(true);
                 self.running_profile = profile.as_ref().map(|pr| (pr.id.clone(), inst.clone()));
@@ -1987,6 +2036,7 @@ fn shortcut(id: &str) -> Result<PathBuf, String> {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.update_presence();
         self.poll();
         let mut actions = vec![];
 
@@ -3528,6 +3578,32 @@ impl App {
                     }
                     changed |= ui.checkbox(&mut self.cfg.restore_after_exit, "Bring PortHub back when the game closes").changed();
                     changed |= ui.checkbox(&mut self.cfg.skip_intro, "Skip the intro movies").changed();
+                    ui.horizontal(|ui| {
+                        changed |= ui
+                            .checkbox(&mut self.cfg.discord_presence, "Show what I play on Discord")
+                            .on_hover_text("Your Discord profile shows \"Playing PortHub\", the port you play and for how long. It goes through the Discord app on this PC.")
+                            .changed();
+                        if self.cfg.discord_presence {
+                            let (text, color) = match self.discord.status() {
+                                discord::Status::Connected => ("connected", GREEN),
+                                discord::Status::Waiting => ("waiting for Discord to run", DIM),
+                                discord::Status::NoId => ("needs a Discord application ID (below)", YELLOW),
+                                discord::Status::Off => ("", DIM),
+                            };
+                            ui.label(RichText::new(text).color(color).size(12.0));
+                        }
+                    });
+                    if self.cfg.discord_presence && (discord::BUILT_IN_ID.is_empty() || !self.cfg.discord_app_id.is_empty()) {
+                        ui.horizontal(|ui| {
+                            ui.add_space(24.0);
+                            ui.label(RichText::new("Discord application ID").color(DIM).size(12.5));
+                            let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.discord_app_id).desired_width(190.0).hint_text("from discord.com/developers"));
+                            if r.changed() {
+                                self.cfg.discord_app_id.retain(|c| c.is_ascii_digit());
+                                changed = true;
+                            }
+                        });
+                    }
                     ui.horizontal(|ui| {
                         ui.label("Console profile for new ports");
                         let label = |c: Console| match c {
