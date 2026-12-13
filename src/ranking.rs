@@ -130,7 +130,8 @@ impl Entry {
                 && t.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
                 && !t.contains("..")
         };
-        if parts.next().is_some() || !ok(host) || !ok(owner) || !ok(repo) || !host.contains('.') || self.id.is_empty() || !ok(&self.id) {
+        // `custom-` is how ports the player adds are named.
+        if parts.next().is_some() || !ok(host) || !ok(owner) || !ok(repo) || !host.contains('.') || !ok(&self.id) || self.id.to_ascii_lowercase().starts_with("custom-") {
             return None;
         }
         if self.kind == "github" && host != "github.com" {
@@ -206,6 +207,7 @@ mod tests {
             {"id":"lan","name":"lan","rank":8,"os":"windows","repo":{"key":"192.168.1.1/a/b","kind":"gitea","unavailableStatus":null},"removedAt":null},
             {"id":"lan2","name":"lan2","rank":9,"os":"windows","repo":{"key":"router.lan/a/b","kind":"gitea","unavailableStatus":null},"removedAt":null},
             {"id":"gh","name":"gh","rank":10,"os":"windows","repo":{"key":"git.gtahub.st/a/b","kind":"gitea","unavailableStatus":null},"removedAt":null},
+            {"id":"custom-mine","name":"mine","rank":11,"os":"windows","repo":{"key":"github.com/x/mine","kind":"github","unavailableStatus":null},"removedAt":null},
             {"id":"vodka","name":"vodka","rank":5,"repo":{"key":"github.com/skuza-oss/vodka","kind":"github","unavailableStatus":null},"removedAt":null}
             ]}"#,
         )

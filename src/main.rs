@@ -491,7 +491,8 @@ impl App {
         let mut added = vec![];
         for e in list.iter() {
             let Some((host, owner, repo)) = e.addable() else { continue };
-            if self.cfg.site_ports.iter().any(|s| s.id.eq_ignore_ascii_case(&e.id)) {
+            // Never under the id of a port that exists (one the player added, say).
+            if self.cfg.site_ports.iter().any(|s| s.id.eq_ignore_ascii_case(&e.id)) || catalog::all().iter().any(|p| p.id.eq_ignore_ascii_case(&e.id)) {
                 continue;
             }
             self.cfg.site_ports.push(config::SitePort {
