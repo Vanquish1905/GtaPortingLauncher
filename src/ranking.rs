@@ -122,7 +122,14 @@ impl Entry {
         }
         let mut parts = self.repo.split('/');
         let (host, owner, repo) = (parts.next()?, parts.next()?, parts.next()?);
-        let ok = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+        // These become folder names and URL parts: letters, digits and `-_.`
+        // only, starting with a letter or digit (so never `.` or `..`).
+        let ok = |t: &str| {
+            t.len() <= 100
+                && t.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+                && t.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+                && !t.contains("..")
+        };
         if parts.next().is_some() || !ok(host) || !ok(owner) || !ok(repo) || !host.contains('.') || self.id.is_empty() || !ok(&self.id) {
             return None;
         }
@@ -178,6 +185,8 @@ mod tests {
             {"id":"cnf","name":"CNF","rank":2,"repo":{"key":"fluxerusercontent.com/a/b/src.zip?x=1","kind":"untracked","unavailableStatus":null},"removedAt":null},
             {"id":"revive","name":"ReVIve","rank":3,"repo":{"key":"gitgud.io/Jrjy3/ReVIve","kind":"gitea","unavailableStatus":404},"removedAt":null},
             {"id":"xmem2","name":"x","rank":4,"os":"linux","repo":{"key":"github.com/a/b","kind":"github","unavailableStatus":null},"removedAt":null},
+            {"id":"..","name":"dots","rank":6,"os":"windows","repo":{"key":"github.com/a/b","kind":"github","unavailableStatus":null},"removedAt":null},
+            {"id":"ok-id","name":"dots2","rank":7,"os":"windows","repo":{"key":"github.com/../b","kind":"github","unavailableStatus":null},"removedAt":null},
             {"id":"vodka","name":"vodka","rank":5,"repo":{"key":"github.com/skuza-oss/vodka","kind":"github","unavailableStatus":null},"removedAt":null}
             ]}"#,
         )
