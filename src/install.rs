@@ -34,7 +34,13 @@ const KEEP_DIRS: &[&str] = &["data", "cache", "saves", "storage", "mods", "dlss"
 const KEEP_FILES: &[&str] = &["controls.ini", "settings.ini", "options.ini", "launcher.ini", "profile.toml", "bcpack-tables.bin", "shadder-config.ini", "jaxe.ini", "launcher.json", "bindings.ini"];
 
 pub fn safe_name(tag: &str) -> String {
-    tag.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect()
+    let mut s: String = tag.chars().take(100).map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
+    // A name made of dots (".", "..") or starting with one would be a folder
+    // above, or a hidden one: a release server could send any tag.
+    if s.is_empty() || s.starts_with('.') {
+        s.insert(0, '_');
+    }
+    s
 }
 
 /// `keep_old`: a profile still plays the version before, so it is left in
@@ -420,6 +426,15 @@ pub fn package_root(dir: &Path, p: &Project) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn release_names_never_leave_the_folder() {
+        for bad in ["..", ".", "", "../x", "..\\x", "/etc", ".hidden"] {
+            let n = super::safe_name(bad);
+            assert!(!n.starts_with('.') && !n.is_empty() && !n.contains(['/', '\\']), "{bad:?} -> {n:?}");
+        }
+        assert_eq!(super::safe_name("v1.2.6"), "v1.2.6");
+    }
+
     use super::*;
 
     fn zip_with(path: &Path, files: &[(&str, &[u8])]) {
