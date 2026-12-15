@@ -107,6 +107,8 @@ pub struct Config {
     /// Delete the zip from Downloads once it is set up.
     pub delete_zip_after: bool,
     pub check_self_on_start: bool,
+    /// A PortHub build the player chose not to be asked about again.
+    pub skip_self_build: u32,
     /// Look for port updates again while open, every this many hours (0: only at start).
     pub check_every_hours: u32,
     /// Take test builds unless a project says otherwise.
@@ -176,6 +178,7 @@ impl Default for Config {
             watch_downloads: true,
             delete_zip_after: false,
             check_self_on_start: true,
+            skip_self_build: 0,
             check_every_hours: 6,
             prereleases_default: false,
             default_console: Console::Auto,

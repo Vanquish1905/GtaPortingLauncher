@@ -237,6 +237,9 @@ struct App {
     setup_path: String,
     confirm_uninstall: Option<String>,
     confirm_unsupported: Option<String>,
+    /// The newer PortHub build the start-up check found, to ask about once.
+    offer_self: Option<u32>,
+    asked_self: bool,
     view: View,
     self_update: Option<Result<github::SelfUpdate, String>>,
     self_job: Option<install::Shared>,
@@ -367,6 +370,8 @@ impl App {
             setup_step: 0,
             confirm_uninstall: None,
             confirm_unsupported: None,
+            offer_self: None,
+            asked_self: false,
             view: View::Projects,
             self_update: None,
             self_job: None,
@@ -809,7 +814,18 @@ impl App {
                     let old = self.cache.entries.get(&id).map(|(_, l)| l.clone()).unwrap_or_default();
                     self.rel.insert(id, Rel::Failed(e, old));
                 }
-                Msg::SelfCheck(r) => self.self_update = Some(r),
+                Msg::SelfCheck(r) => {
+                    // Asked once per start, and not for a build the player skipped.
+                    if let Ok(u) = &r
+                        && u.build > github::own_build()
+                        && u.build != self.cfg.skip_self_build
+                        && !self.asked_self
+                    {
+                        self.offer_self = Some(u.build);
+                        self.asked_self = true;
+                    }
+                    self.self_update = Some(r);
+                }
                 Msg::StartMenu(r) => match r {
                     Ok(exe) if self.cfg.start_menu => {
                         if self.cfg.start_menu_exe != exe {
@@ -3998,6 +4014,41 @@ impl App {
                     if ui.button(RichText::new("Uninstall").color(RED)).clicked() {
                         actions.push(Action::Uninstall(id.clone()));
                         self.confirm_uninstall = None;
+                    }
+                });
+            });
+        }
+        // A newer PortHub: ask, but not while a game is running or installing.
+        if let Some(build) = self.offer_self
+            && self.running.is_none()
+            && self.jobs.is_empty()
+            && self.busy.is_none()
+        {
+            egui::Modal::new(egui::Id::unique("offer_self")).frame(card(PANEL)).show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(RichText::new("A new PortHub is out").font(heading(24.0)).color(TEXT));
+                ui.add_space(2.0);
+                let have = github::own_build();
+                let have = if have > 0 { format!("build {have}") } else { "a build made by hand".into() };
+                ui.label(RichText::new(format!("PortHub build {build} is ready; you have {have}.")).color(DIM));
+                ui.add_space(6.0);
+                ui.label("Update now? PortHub downloads it from its GitHub releases, checks it against GitHub's checksum and restarts. Your ports, saves and settings stay as they are.");
+                ui.add_space(4.0);
+                ui.hyperlink_to(RichText::new("What changed").size(12.5), format!("https://github.com/{}/commits/main", github::SELF_REPO));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let b = egui::Button::new(RichText::new("Update now").color(Color32::WHITE).strong()).fill(PINK.gamma_multiply(0.85)).min_size(vec2(120.0, 32.0));
+                    if ui.add(b).clicked() {
+                        self.offer_self = None;
+                        actions.push(Action::UpdateSelf);
+                    }
+                    if ui.add(egui::Button::new("Later").min_size(vec2(80.0, 32.0))).on_hover_text("The Update PortHub button at the top stays").clicked() {
+                        self.offer_self = None;
+                    }
+                    if ui.add(egui::Button::new("Skip this build").min_size(vec2(110.0, 32.0))).on_hover_text("Don't ask again until a newer build is out").clicked() {
+                        self.cfg.skip_self_build = build;
+                        self.cfg.save();
+                        self.offer_self = None;
                     }
                 });
             });
