@@ -26,9 +26,11 @@ version of GTA VI on a PC. It is one `.exe` with nothing to install. It:
 - **lets you choose where things go**: the installed projects, the shader caches (moved with a
   directory junction, so every project and its own launcher still finds them) and the shared
   save, each with a **Default** button that puts it back;
-- **updates itself**: **Update PortHub** appears when a newer build is on this repository's
-  Releases page, downloads it, checks its SHA-256, and restarts. (This needs the repository to
-  be public: a private repository's releases can't be read without signing in.)
+- **updates itself**: at start it looks for a newer build on this repository's Releases page and
+  asks whether to update (**Update now**, **Later**, or **Skip this build**). Updating downloads it,
+  checks it against GitHub's SHA-256 and restarts;
+- **is in Windows search**: the first start adds PortHub to the Start menu (and moves the entry along
+  if you move `PortHub.exe`), so typing "PortHub" in the search bar finds it. Settings turns it off.
 - **starts the game** with your game folder, as Xbox Series X or Series S (picked from your
   video memory, or by you), or opens a project's own launcher. Launch options let you choose the
   program and its arguments (`{game_exe}`, `{game_dir}`, `{console}`), and a desktop shortcut
