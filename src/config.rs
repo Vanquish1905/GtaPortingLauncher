@@ -148,6 +148,10 @@ pub struct Config {
     pub discord_presence: bool,
     /// Another Discord application to show up as (empty: PortHub's own).
     pub discord_app_id: String,
+    /// PortHub has an entry in the Start menu (found by Windows search),
+    /// and the program it was last made for.
+    pub start_menu: bool,
+    pub start_menu_exe: String,
     pub site_ports: Vec<SitePort>,
 }
 
@@ -195,6 +199,8 @@ impl Default for Config {
             auto_add_builds: true,
             discord_presence: true,
             discord_app_id: String::new(),
+            start_menu: true,
+            start_menu_exe: String::new(),
             site_ports: Vec::new(),
         }
     }

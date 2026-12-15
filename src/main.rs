@@ -19,6 +19,7 @@ mod profiles;
 mod ranking;
 mod saves;
 mod selfupdate;
+mod shell;
 mod storage;
 mod testsaves;
 mod sys;
@@ -54,6 +55,8 @@ enum Msg {
     Releases(String, Result<Vec<Release>, String>),
     Installed(String, Result<Installed, String>),
     SelfCheck(Result<github::SelfUpdate, String>),
+    /// The program PortHub's Start menu entry now points at.
+    StartMenu(Result<String, String>),
     ModReleases(String, Result<Vec<Release>, String>),
     ModInstalled(String, Result<mods::ModInstalled, String>),
     /// A storage task ended: its message, and what changed.
@@ -427,7 +430,24 @@ impl App {
         if app.cfg.check_self_on_start {
             app.check_self();
         }
+        if app.cfg.start_menu {
+            app.add_to_start_menu();
+        }
         app
+    }
+
+    /// Puts PortHub in the Start menu, so Windows search finds it (once, and
+    /// again when the program has moved).
+    fn add_to_start_menu(&mut self) {
+        if !cfg!(windows) {
+            return;
+        }
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let known = self.cfg.start_menu_exe.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::StartMenu(shell::add_to_start_menu(&known)));
+            ctx.request_repaint();
+        });
     }
 
     fn check_self(&mut self) {
@@ -790,6 +810,16 @@ impl App {
                     self.rel.insert(id, Rel::Failed(e, old));
                 }
                 Msg::SelfCheck(r) => self.self_update = Some(r),
+                Msg::StartMenu(r) => match r {
+                    Ok(exe) if self.cfg.start_menu => {
+                        if self.cfg.start_menu_exe != exe {
+                            self.cfg.start_menu_exe = exe;
+                            self.cfg.save();
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.say(format!("PortHub could not add itself to the Start menu: {e}"), YELLOW),
+                },
                 Msg::ModReleases(id, Ok(list)) => {
                     self.cache.entries.insert(format!("mod:{id}"), (config::now(), list.clone()));
                     self.cache.save();
@@ -2012,23 +2042,7 @@ fn shortcut(id: &str) -> Result<PathBuf, String> {
         let desktop = PathBuf::from(String::from_utf8_lossy(&desktop.stdout).trim());
         let name: String = format!("GTA VI - {}", p.name).chars().filter(|c| !"\\/:*?\"<>|".contains(*c)).collect();
         let lnk = desktop.join(format!("{name}.lnk"));
-        let q = |s: &str| s.replace('\'', "''");
-        let script = format!(
-            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.Arguments='--play {}';$s.WorkingDirectory='{}';$s.IconLocation='{},0';$s.Save()",
-            q(&lnk.display().to_string()),
-            q(&exe.display().to_string()),
-            q(id),
-            q(&exe.parent().unwrap_or(std::path::Path::new(".")).display().to_string()),
-            q(&exe.display().to_string()),
-        );
-        let out = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-Command", &script])
-            .creation_flags(0x0800_0000)
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() || !lnk.exists() {
-            return Err(format!("Could not make the shortcut: {}", String::from_utf8_lossy(&out.stderr).trim()));
-        }
+        shell::make_lnk(&lnk, &exe, &format!("--play {id}"), &format!("Play {} with PortHub", p.name))?;
         Ok(lnk)
     }
     #[cfg(not(windows))]
@@ -3597,6 +3611,21 @@ impl App {
                             ui.label(RichText::new(text).color(color).size(12.0));
                         }
                     });
+                    if cfg!(windows) {
+                        let r = ui
+                            .checkbox(&mut self.cfg.start_menu, "Show PortHub in the Start menu and Windows search")
+                            .on_hover_text("An entry in the Start menu's programs, pointing at this PortHub.exe (updated when you move it)");
+                        if r.changed() {
+                            changed = true;
+                            if self.cfg.start_menu {
+                                self.cfg.start_menu_exe.clear();
+                                self.add_to_start_menu();
+                            } else {
+                                shell::remove_from_start_menu();
+                                self.cfg.start_menu_exe.clear();
+                            }
+                        }
+                    }
                     if self.cfg.discord_presence && (discord::BUILT_IN_ID.is_empty() || !self.cfg.discord_app_id.is_empty()) {
                         ui.horizontal(|ui| {
                             ui.add_space(24.0);
