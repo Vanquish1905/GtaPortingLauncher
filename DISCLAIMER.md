@@ -50,9 +50,14 @@ repository; it will be removed.
 
 The mods and mod menus PortHub lists, and any mod you add yourself, are third-party software by independent authors.
 PortHub does not make, host, review or endorse them; it downloads them from their authors' own release pages and
-copies their files into the port you choose. Use them at your own risk, for offline single-player only: never use
-mods, trainers or menus in any online mode. A mod's author can ask for their mod to be removed from PortHub's list by
-opening an issue.
+copies their files into the port you choose. Use them at your own risk. Mods, trainers and menus are for offline
+single-player only: never use them in any online mode.
+
+The multiplayer mods PortHub lists connect only to servers run by players, never to Rockstar's, Take-Two's or
+Microsoft's (Xbox) services. PortHub does not run, list, moderate or vouch for any server; whoever hosts one is
+responsible for it, and can see the IP address of everyone who joins. Only join servers run by people you trust.
+
+A mod's author can ask for their mod to be removed from PortHub's list by opening an issue.
 
 ## Shared saves
 

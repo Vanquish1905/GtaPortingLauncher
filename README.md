@@ -132,7 +132,8 @@ setting asks for an ID.
 The **Mods** tab lists a few mods and menus that PortHub can download and set up for you. Download a mod once, switch
 it on, then tick the ports and profiles to use it with. Switching a mod off keeps it and its ports, but it loads nowhere
 until you switch it back on. Before a paired port starts, PortHub copies the mod into the folder that port
-loads mods from (for most ports, a `mods` folder beside its own program, so every port has its own set). When you
+loads mods from (for most ports, a `mods` folder beside its own program; for larp builds with `series-s.cmd`, the
+release's own `mods` folder; so every port has its own set). When you
 untick it, PortHub takes out only the files it put there, puts back any file the mod had replaced, and leaves the mod's
 own settings. Mod updates are offered like port updates (installed by themselves only if you turn that on).
 
@@ -151,6 +152,26 @@ Kerosene ships ViceHook itself, so PortHub won't pair both with one port, and it
 the same file. You can also add a mod you downloaded yourself (`.zip`, `.7z`, `.asi` or `.dll`) with **Add a mod from
 a file**. Nothing is ever put into your game folder. Mods are made by other people: PortHub does not check what they do
 in game. Never use mods or menus online.
+
+### Multiplayer
+
+Below the mods, a **Multiplayer** section lists open-source mods for playing together. They only connect to servers
+that players run themselves, never to Rockstar's or Xbox's services. Pair one with a port like any mod (one
+multiplayer mod per port):
+
+| Mod | Licence | For | Opens with |
+|---|---|---|---|
+| [Vice Link](https://git.gtahub.st/NextMP/ViceLink) | GPL-3.0 | larp builds, Vodka | F11 (pad: RB + d-pad right) |
+| [ReVIvedMP](https://github.com/ReVIvedMP/ReVIved-MP) (formerly SixM) | GPL-3.0 | larp builds | F8 |
+
+- **Vice Link** has its own in-game server browser; hosting shares a link through Cloudflare's official `cloudflared`.
+- **ReVIvedMP** joins the server you type under Multiplayer (host or host:port, port 7777 by default), with your name
+  and, if the server has one, its password. PortHub hands these to the game when a port paired with ReVIvedMP starts;
+  with no server set the mod stays off. The password is never saved. To host, **Open the server kit** and run
+  `Host-Server.cmd`; friends usually join over a private VPN such as Radmin or Hamachi.
+
+Everyone in a session needs the same port and mod version, and the host can see your IP address. Don't pair trainers
+or menus with a port you use to play with others.
 
 ## Profiles
 
