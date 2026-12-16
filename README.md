@@ -155,20 +155,27 @@ in game. Never use mods or menus online.
 
 ### Multiplayer
 
-Below the mods, a **Multiplayer** section lists open-source mods for playing together. They only connect to servers
-that players run themselves, never to Rockstar's or Xbox's services. Pair one with a port like any mod (one
-multiplayer mod per port):
+Below the mods, a **Multiplayer** section lets you play with others. Choose the multiplayer mod you want to use, the
+port to play it on and your name, then press **Join** on a server. PortHub downloads the mod if needed, pairs it with
+that port (in place of any other multiplayer mod there) and starts the game on that server. These mods only connect
+to servers that players or the mod's own team run, never to Rockstar's or Xbox's services.
 
-| Mod | Licence | For | Opens with |
-|---|---|---|---|
-| [Vice Link](https://git.gtahub.st/NextMP/ViceLink) | GPL-3.0 | larp builds, Vodka | F11 (pad: RB + d-pad right) |
-| [ReVIvedMP](https://github.com/ReVIvedMP/ReVIved-MP) (formerly SixM) | GPL-3.0 | larp builds | F8 |
+| Mod | Licence | For | Servers | How PortHub joins |
+|---|---|---|---|---|
+| [SixM](https://github.com/traidy2222/FasterMP) | GPL-3.0 | larp builds, Vodka, Darner, VIctory, Ocean Drive | public list | asks SixM to join that server once, checked by its fingerprint |
+| [VI:MP](https://github.com/VI-MP/VI-MP) | GPL-3.0 | larp builds, Vodka, VIctory, Darner | public list | starts the game through VI:MP's own `vimp.exe play` |
+| [Vice Link](https://git.gtahub.st/NextMP/ViceLink) | GPL-3.0 | larp builds, Vodka | public list | fills in the address: press F11, then Join |
+| [ReVIvedMP](https://github.com/ReVIvedMP/ReVIved-MP) | GPL-3.0 | larp builds | a friend's | direct connect (port 7777 by default) |
 
-- **Vice Link** has its own in-game server browser; hosting shares a link through Cloudflare's official `cloudflared`.
-- **ReVIvedMP** joins the server you type under Multiplayer (host or host:port, port 7777 by default), with your name
-  and, if the server has one, its password. PortHub hands these to the game when a port paired with ReVIvedMP starts;
-  with no server set the mod stays off. The password is never saved. To host, **Open the server kit** and run
-  `Host-Server.cmd`; friends usually join over a private VPN such as Radmin or Hamachi.
+- **Server lists.** PortHub reads each mod's own public list (`sixm-servers.vercel.app`, `masterlist.vimp.app`,
+  Vice Link's `vicelink-mp.workers.dev`) when you open it, and shows official servers first. Each mod's official
+  servers are built in, so there's always something to join if a list can't be read. Search the list by name, or
+  use **Direct connect** with a host:port.
+- **SixM** updates itself in the port; PortHub keeps that newer copy and still takes it out if you switch mods.
+- **VI:MP** puts its client into the port only while the game runs, and plays free roam from a save of its own.
+- **ReVIvedMP** has no public list: to host, **Open the server kit** and run `Host-Server.cmd`; friends usually join
+  over a private VPN such as Radmin or Hamachi.
+- Passwords are never saved.
 
 Everyone in a session needs the same port and mod version, and the host can see your IP address. Don't pair trainers
 or menus with a port you use to play with others.

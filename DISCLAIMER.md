@@ -55,7 +55,9 @@ single-player only: never use them in any online mode.
 
 The multiplayer mods PortHub lists connect only to servers run by players, never to Rockstar's, Take-Two's or
 Microsoft's (Xbox) services. PortHub does not run, list, moderate or vouch for any server; whoever hosts one is
-responsible for it, and can see the IP address of everyone who joins. Only join servers run by people you trust.
+responsible for it, and can see the IP address of everyone who joins. The server lists PortHub shows come from each
+mod's own list service as it publishes them (only their official servers are built in); PortHub does not check what
+a server runs. Only join servers run by people you trust.
 
 A mod's author can ask for their mod to be removed from PortHub's list by opening an issue.
 
