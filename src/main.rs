@@ -4100,11 +4100,17 @@ impl App {
 
 // ---------------------------------------------------------------- mods & profiles
 
-const MOD_RULES: &str = "PortHub only lists mods that are open source (code and licence public), are made for offline \
-story mode, install by copying files (no injector, nothing patched in the game), and come from their author's own \
-release page. Downloads are checked against the SHA-256 the release publishes where it publishes one. Mods go into \
+const MOD_RULES: &str = "PortHub only lists mods that are open source (code and licence public), install by copying \
+files (no injector, nothing patched in the game), and come from their author's own release page. Menus and trainers \
+are for offline story mode; multiplayer mods play only on servers other players run, never on Rockstar's or Xbox's \
+services. Downloads are checked against the SHA-256 the release publishes where it publishes one. Mods go into \
 the port's own folder, never into your game folder; any file a mod replaces is backed up and put back when you \
-take it out. Never use mods or menus online.";
+take it out.";
+
+const MP_RULES: &str = "Multiplayer mods connect your game to other players' games through a server one of you runs. \
+They never use Rockstar's or Xbox's services or accounts. Everyone in a session needs the same mod version. A server's \
+host can see your IP address (as with any game server): play with people you trust, and don't turn trainers on in \
+other people's sessions. Run only one multiplayer mod in a port at a time.";
 
 /// A mod as the Mods page shows it (from the list, or added by the player).
 struct ModRow {
@@ -4120,6 +4126,7 @@ struct ModRow {
     custom: bool,
     url: Option<String>,
     requires: Vec<String>,
+    multiplayer: bool,
 }
 
 /// An on/off switch.
@@ -4170,6 +4177,7 @@ impl App {
                 custom: false,
                 url: Some(d.url()),
                 requires: d.requires.iter().map(|r| r.to_string()).collect(),
+                multiplayer: d.multiplayer,
             })
             .collect();
         rows.extend(self.cfg.custom_mods.iter().map(|m| ModRow {
@@ -4185,6 +4193,7 @@ impl App {
             custom: true,
             url: None,
             requires: vec![],
+            multiplayer: false,
         }));
         rows
     }
@@ -4252,9 +4261,38 @@ impl App {
                 _ => true,
             })
             .collect();
-        if shown.is_empty() {
+        let (multi, single): (Vec<ModRow>, Vec<ModRow>) = shown.into_iter().partition(|r| r.multiplayer);
+        if single.is_empty() && multi.is_empty() {
             ui.label(RichText::new("Nothing here yet.").color(DIM));
         }
+        self.mod_grid(ui, single, actions);
+
+        // Multiplayer: its own section, with what to know before joining.
+        if !multi.is_empty() {
+            ui.add_space(10.0);
+            card(CARD).inner_margin(Margin::same(22)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Multiplayer").font(heading(24.0)).color(TEXT));
+                    pill(ui, "PLAY WITH FRIENDS", PURPLE);
+                });
+                ui.label(RichText::new("Mods that let you play together on servers players run. Pair one with a port like any mod.").color(TEXT));
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new(RichText::new("🛡  Before you play with others").color(GREEN)).id_salt("mprules").show(ui, |ui| {
+                    ui.label(RichText::new(MP_RULES).color(DIM).size(12.5));
+                });
+                self.mp_settings(ui);
+            });
+            ui.add_space(14.0);
+            self.mod_grid(ui, multi, actions);
+        }
+    }
+
+    /// Settings a multiplayer mod reads when the game starts (none yet).
+    fn mp_settings(&self, _ui: &mut Ui) {}
+
+    /// Mod cards, two side by side when there is room.
+    fn mod_grid(&self, ui: &mut Ui, shown: Vec<ModRow>, actions: &mut Vec<Action>) {
         let wide = ui.available_width() >= WIDE;
         if wide {
             let mut it = shown.into_iter().peekable();

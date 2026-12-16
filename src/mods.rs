@@ -98,6 +98,8 @@ pub struct ModDef {
     pub conflicts: &'static [&'static str],
     /// A base other mods need, with no menu of its own.
     pub loader: bool,
+    /// Plays with other people (listed under Multiplayer).
+    pub multiplayer: bool,
 }
 
 impl ModDef {
@@ -145,10 +147,11 @@ const fn maybe(anchor: &'static str, take: Take, to: To) -> Put {
 
 use Family::*;
 
-/// Only mods that are open source (licence and code public), say they are
-/// for offline story mode only, install by copying files (no injector, no
-/// patched game files), and are published on their author's own release
-/// page are listed.
+/// Only mods that are open source (licence and code public), install by
+/// copying files (no injector, no patched game files) and are published on
+/// their author's own release page are listed. Menus and trainers must be
+/// for offline story mode; multiplayer mods must play only on servers
+/// players run, never on Rockstar's or Xbox's services.
 pub static MODS: &[ModDef] = &[
     ModDef {
         id: "kerosene",
@@ -177,6 +180,7 @@ pub static MODS: &[ModDef] = &[
         requires: &[],
         conflicts: &["vicehook"],
         loader: false,
+        multiplayer: false,
     },
     ModDef {
         id: "vicehook",
@@ -198,6 +202,7 @@ pub static MODS: &[ModDef] = &[
         requires: &[],
         conflicts: &["kerosene"],
         loader: false,
+        multiplayer: false,
     },
     ModDef {
         id: "worldsmith",
@@ -218,6 +223,7 @@ pub static MODS: &[ModDef] = &[
         requires: &[],
         conflicts: &[],
         loader: false,
+        multiplayer: false,
     },
     ModDef {
         id: "vise",
@@ -239,6 +245,7 @@ pub static MODS: &[ModDef] = &[
         requires: &[],
         conflicts: &[],
         loader: false,
+        multiplayer: false,
     },
     ModDef {
         id: "modsdk",
@@ -259,6 +266,7 @@ pub static MODS: &[ModDef] = &[
         requires: &[],
         conflicts: &[],
         loader: true,
+        multiplayer: false,
     },
     ModDef {
         id: "sdk-trainer",
@@ -279,6 +287,30 @@ pub static MODS: &[ModDef] = &[
         requires: &["modsdk"],
         conflicts: &[],
         loader: false,
+        multiplayer: false,
+    },
+    ModDef {
+        id: "vicelink",
+        name: "Vice Link",
+        owner: "NextMP",
+        repo: "ViceLink",
+        host: Host::Gitea("git.gtahub.st"),
+        license: "GPL-3.0",
+        tagline: "Multiplayer: shared world, chat, voice, PvP, duels and experimental story co-op",
+        about: "An open-source multiplayer mod for LarpCity and Vodka. Find games in its in-game server browser, or host \
+                your own and share a link (it brings Cloudflare's official cloudflared for that). Connections are \
+                encrypted and servers are checked by their key. It never touches Rockstar's or Xbox's services: \
+                every server is run by a player. Everyone in a session needs the same version.",
+        key: "F11 (pad: RB + d-pad right)",
+        variants: &[Variant {
+            families: &[Larp, Vodka],
+            rules: &["+vicelink", "+full", "+.zip"],
+            puts: &[put("ViceLink.dll", Take::Siblings, To::Mods("")), maybe("cloudflared.exe", Take::File, To::Mods("ViceLink"))],
+        }],
+        requires: &[],
+        conflicts: &[],
+        loader: false,
+        multiplayer: true,
     },
 ];
 
@@ -932,6 +964,41 @@ mod tests {
         let t = find_target(&inst).unwrap();
         assert_eq!(t.mods_dir, root.join("mods"));
         assert!(t.also.contains(&root.join("bin").join("mods")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vice_link_goes_where_its_installer_puts_it() {
+        let v = get("vicelink").unwrap();
+        assert!(v.multiplayer);
+        assert!(matches("ViceLink-v0.22.0-FULL.zip", v.variants[0].rules));
+        assert!(!matches("ViceLink-v0.22.0-UPDATE.zip", v.variants[0].rules));
+        assert!(!matches("ViceLink-v0.22.0-source.zip", v.variants[0].rules));
+
+        let root = std::env::temp_dir().join(format!("porthub-vicelink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // A LarpCity release.
+        let port = root.join("port");
+        fs::create_dir_all(port.join("bin")).unwrap();
+        fs::write(port.join("bin").join("larp.exe"), b"exe").unwrap();
+        fs::write(port.join("series-s.cmd"), b"@echo off").unwrap();
+        // Vice Link's FULL zip, unpacked.
+        let dl = root.join("dl");
+        fs::create_dir_all(dl.join("ViceLink-v0.22.0").join("mods").join("ViceLink")).unwrap();
+        let m = dl.join("ViceLink-v0.22.0").join("mods");
+        fs::write(dl.join("ViceLink-v0.22.0").join("Install-ViceLink.cmd"), b"@echo off").unwrap();
+        fs::write(m.join("ViceLink.dll"), b"dll").unwrap();
+        fs::write(m.join("ViceLink").join("rvas.json"), b"{}").unwrap();
+        fs::write(m.join("ViceLink").join("cloudflared.exe"), b"exe").unwrap();
+        let mut cfg = Config::default();
+        cfg.mods.insert("vicelink".into(), ModInstalled { tag: "v0.22.0".into(), dirs: vec![dl.clone()], ..Default::default() });
+        let inst = Installed { tag: "v1".into(), dir: port.clone(), asset: "x.zip".into(), sha256: String::new(), verified: false, installed_at: 0 };
+        let t = find_target(&inst).unwrap();
+        let mut got: Vec<PathBuf> = list_files(&cfg, "vicelink", &t).unwrap().into_iter().map(|(_, d)| d).collect();
+        got.sort();
+        got.dedup();
+        let mods = port.join("mods");
+        assert_eq!(got, vec![mods.join("ViceLink").join("cloudflared.exe"), mods.join("ViceLink").join("rvas.json"), mods.join("ViceLink.dll")]);
         let _ = fs::remove_dir_all(&root);
     }
 
