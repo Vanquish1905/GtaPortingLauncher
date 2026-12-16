@@ -173,6 +173,8 @@ enum Action {
     AddModFile,
     RefreshMods,
     FindHubMods,
+    UpdateAllMods,
+    ModAuto(bool),
     HubAuto(bool),
     ToggleMod(String, bool),
     ModFilter(u8),
@@ -942,7 +944,7 @@ impl App {
     }
 
     fn mod_auto_update(&mut self, id: &str, _list: &[Release]) {
-        if self.cfg.auto_update && self.mod_update(id).is_some() && !self.mod_jobs.contains_key(id) {
+        if (self.cfg.auto_update_mods || self.cfg.auto_update) && self.mod_update(id).is_some() && !self.mod_jobs.contains_key(id) {
             self.start_mod_install(id);
         }
     }
@@ -1956,6 +1958,23 @@ impl App {
             }
             Action::RefreshMods => self.refresh_mods(true, false),
             Action::FindHubMods => self.fetch_hub(),
+            Action::UpdateAllMods => {
+                let ids: Vec<String> = self.cfg.mods.keys().filter(|id| self.mod_update(id).is_some()).cloned().collect();
+                for id in ids {
+                    self.start_mod_install(&id);
+                }
+            }
+            Action::ModAuto(on) => {
+                self.cfg.auto_update_mods = on;
+                self.cfg.save();
+                if on {
+                    let ids: Vec<String> = self.cfg.mods.keys().cloned().collect();
+                    for id in ids {
+                        let list = self.mod_releases(&id).to_vec();
+                        self.mod_auto_update(&id, &list);
+                    }
+                }
+            }
             Action::HubAuto(on) => {
                 self.cfg.auto_add_mods = on;
                 self.cfg.save();
@@ -4576,6 +4595,15 @@ impl App {
                     if ui.button("⟳  Check for updates").clicked() {
                         actions.push(Action::RefreshMods);
                     }
+                    let updates = self.cfg.mods.keys().filter(|id| self.mod_update(id).is_some() && !self.mod_jobs.contains_key(*id)).count();
+                    if updates > 0
+                        && ui
+                            .add(egui::Button::new(RichText::new(format!("⬆  Update all ({updates})")).color(Color32::WHITE).strong()).fill(PINK))
+                            .on_hover_text("Downloads the new release of every mod that has one; ports they load in get the new files")
+                            .clicked()
+                    {
+                        actions.push(Action::UpdateAllMods);
+                    }
                 });
             });
             ui.label(
@@ -4590,6 +4618,10 @@ impl App {
                 pill(ui, &format!("{downloaded} downloaded"), TEAL);
                 pill(ui, &format!("{on} switched on"), GREEN);
                 pill(ui, &format!("{in_use} in use"), ORANGE);
+                let mut auto = self.cfg.auto_update_mods;
+                if ui.checkbox(&mut auto, "Update mods by themselves").on_hover_text("When a downloaded mod has a new release, PortHub fetches it at start").changed() {
+                    actions.push(Action::ModAuto(auto));
+                }
                 ui.add_space(16.0);
                 for (i, label) in ["All", "Downloaded", "Not downloaded"].iter().enumerate() {
                     if chip(ui, label, self.mod_filter == i as u8, true).clicked() {

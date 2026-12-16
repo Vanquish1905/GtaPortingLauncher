@@ -124,6 +124,8 @@ pub struct Config {
     pub hub_mods: Vec<crate::mods::HubMod>,
     /// Adds new mods from the community list by itself.
     pub auto_add_mods: bool,
+    /// Downloaded mods update by themselves when a new release comes out.
+    pub auto_update_mods: bool,
     /// Look for port updates again while open, every this many hours (0: only at start).
     pub check_every_hours: u32,
     /// Take test builds unless a project says otherwise.
@@ -203,6 +205,7 @@ impl Default for Config {
             mp_mode: String::new(),
             hub_mods: vec![],
             auto_add_mods: true,
+            auto_update_mods: true,
             check_every_hours: 6,
             prereleases_default: false,
             default_console: Console::Auto,
