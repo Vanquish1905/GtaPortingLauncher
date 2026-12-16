@@ -93,6 +93,13 @@ pub fn get(url: &str, accept: Option<&str>) -> Result<ureq::http::Response<ureq:
 
 /// The same, from this byte on (a download that was cut off goes on where
 /// it stopped, if the server can).
+/// A JSON document of at most `limit` bytes.
+pub fn get_json(url: &str, limit: u64) -> Result<serde_json::Value, String> {
+    let host = url.split('/').nth(2).unwrap_or(url);
+    let mut r = get(url, Some("application/json")).map_err(|e| format!("{host}: {e}"))?;
+    r.body_mut().with_config().limit(limit).read_json().map_err(|e| format!("{host} sent something unexpected: {e}"))
+}
+
 pub fn get_from(url: &str, accept: Option<&str>, from: u64) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
     let call = |a: ureq::Agent| {
         let mut r = a.get(url);

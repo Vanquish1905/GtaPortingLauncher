@@ -59,6 +59,7 @@ enum Msg {
     /// The program PortHub's Start menu entry now points at.
     StartMenu(Result<String, String>),
     ModReleases(String, Result<Vec<Release>, String>),
+    Hub(Result<Vec<mods::HubMod>, String>),
     ModInstalled(String, Result<mods::ModInstalled, String>),
     /// A storage task ended: its message, and what changed.
     Done(Result<String, String>, Change),
@@ -171,6 +172,8 @@ enum Action {
     MpJoin(Box<servers::Server>),
     AddModFile,
     RefreshMods,
+    FindHubMods,
+    HubAuto(bool),
     ToggleMod(String, bool),
     ModFilter(u8),
     PlayProfile(String),
@@ -281,6 +284,11 @@ struct App {
     /// A profile to start once its port version is downloaded.
     pending_play: Option<String>,
     mod_filter: u8,
+    /// Mods to install once their releases arrive.
+    mod_pending: std::collections::HashSet<String>,
+    hub_busy: bool,
+    hub_error: Option<String>,
+    hub_search: String,
     /// The game's own process once its launcher handed over to it.
     handoff: Option<String>,
     last_proc_check: Instant,
@@ -459,6 +467,10 @@ impl App {
             draft: None,
             pending_play: None,
             mod_filter: 0,
+            mod_pending: Default::default(),
+            hub_busy: false,
+            hub_error: None,
+            hub_search: String::new(),
             handoff: None,
             last_proc_check: Instant::now(),
             snap_pending: false,
@@ -494,6 +506,11 @@ impl App {
         app.cfg.installed.retain(|_, i| i.dir.is_dir());
         app.rescan();
         app.refresh(false, false);
+        // Community mods known from the last start, then the list's news.
+        mods::register(&app.cfg.hub_mods);
+        if app.cfg.auto_add_mods {
+            app.fetch_hub();
+        }
         // Installed mods are checked for updates at every start.
         app.refresh_mods(false, true);
         if app.cfg.check_self_on_start {
@@ -572,6 +589,42 @@ impl App {
             let _ = tx.send(Msg::Ranking(ranking::fetch()));
             ctx.request_repaint();
         });
+    }
+
+    /// Reads the community mod list (PortWatch VI) in the background.
+    fn fetch_hub(&mut self) {
+        if self.hub_busy {
+            return;
+        }
+        self.hub_busy = true;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Hub(mods::fetch_hub()));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Takes in a fresh community list: new mods are added, and ones that
+    /// left the list stay while they are downloaded.
+    fn take_hub(&mut self, list: Vec<mods::HubMod>) {
+        let first = self.cfg.hub_mods.is_empty();
+        let new: Vec<String> = list.iter().filter(|m| !self.cfg.hub_mods.iter().any(|o| o.id == m.id)).map(|m| m.name.clone()).collect();
+        let mut keep: Vec<mods::HubMod> =
+            self.cfg.hub_mods.iter().filter(|o| !list.iter().any(|m| m.id == o.id) && self.cfg.mods.contains_key(&format!("hub-{}", o.id))).cloned().collect();
+        let mut list = list;
+        list.append(&mut keep);
+        if list != self.cfg.hub_mods {
+            self.cfg.hub_mods = list;
+            self.cfg.save();
+        }
+        mods::register(&self.cfg.hub_mods);
+        if first {
+            self.say(format!("Added {} community mods from PortWatch VI (see Mods).", new.len()), GREEN);
+        } else if !new.is_empty() {
+            let names = new.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+            let more = if new.len() > 3 { format!(" and {} more", new.len() - 3) } else { String::new() };
+            self.say(format!("New community mods in Mods: {names}{more}."), GREEN);
+        }
     }
 
     /// Reads a multiplayer mod's public server list in the background.
@@ -828,8 +881,9 @@ impl App {
 
     /// Fetches the mods' release lists (only the installed ones' when `installed_only`).
     fn refresh_mods(&mut self, force: bool, installed_only: bool) {
-        for def in mods::MODS {
-            if installed_only && !self.cfg.mods.contains_key(def.id) {
+        for def in mods::all() {
+            // Community mods are many: theirs are read once downloaded (or on Download).
+            if (installed_only || mods::is_hub(def)) && !self.cfg.mods.contains_key(def.id) {
                 continue;
             }
             let key = format!("mod:{}", def.id);
@@ -854,6 +908,22 @@ impl App {
                 ctx.request_repaint();
             });
         }
+    }
+
+    fn fetch_mod_releases(&mut self, id: &str) {
+        if matches!(self.mod_rel.get(id), Some(Rel::Loading)) {
+            return;
+        }
+        self.mod_rel.insert(id.into(), Rel::Loading);
+        let (tx, ctx, id) = (self.tx.clone(), self.ctx.clone(), id.to_string());
+        std::thread::spawn(move || {
+            let r = match mods::get(&id) {
+                Some(d) => github::releases_at(&d.api_releases(), d.host_name(), d.host == Host::GitHub),
+                None => Err("unknown mod".into()),
+            };
+            let _ = tx.send(Msg::ModReleases(id, r));
+            ctx.request_repaint();
+        });
     }
 
     fn mod_releases(&self, id: &str) -> &[Release] {
@@ -884,8 +954,12 @@ impl App {
         }
         let list = self.mod_releases(id).to_vec();
         if list.is_empty() {
-            self.say(format!("{}: its releases could not be read yet. Try again in a moment.", def.name), YELLOW);
-            self.refresh_mods(true, false);
+            if let Some(Rel::Failed(e, _)) = self.mod_rel.get(id) {
+                self.say(format!("{}: its releases could not be read ({e}). Trying again.", def.name), YELLOW);
+            }
+            // Read them now and install when they arrive.
+            self.mod_pending.insert(id.to_string());
+            self.fetch_mod_releases(id);
             return;
         }
         let progress: install::Shared = Arc::new(Mutex::new(Default::default()));
@@ -1050,11 +1124,32 @@ impl App {
                     self.cache.entries.insert(format!("mod:{id}"), (config::now(), list.clone()));
                     self.cache.save();
                     self.mod_rel.insert(id.clone(), Rel::Ready(list.clone()));
-                    self.mod_auto_update(&id, &list);
+                    if self.mod_pending.remove(&id) {
+                        if list.is_empty() {
+                            self.say(format!("{} has no release to download yet.", self.mod_name(&id)), YELLOW);
+                        } else {
+                            self.start_mod_install(&id);
+                        }
+                    } else {
+                        self.mod_auto_update(&id, &list);
+                    }
                 }
                 Msg::ModReleases(id, Err(e)) => {
                     let old = self.cache.entries.get(&format!("mod:{id}")).map(|(_, l)| l.clone()).unwrap_or_default();
+                    if self.mod_pending.remove(&id) {
+                        self.say(format!("{}: its releases could not be read: {e}", self.mod_name(&id)), RED);
+                    }
                     self.mod_rel.insert(id, Rel::Failed(e, old));
+                }
+                Msg::Hub(r) => {
+                    self.hub_busy = false;
+                    match r {
+                        Ok(list) => {
+                            self.hub_error = None;
+                            self.take_hub(list);
+                        }
+                        Err(e) => self.hub_error = Some(e),
+                    }
                 }
                 Msg::ModInstalled(id, r) => {
                     self.mod_jobs.remove(&id);
@@ -1860,6 +1955,14 @@ impl App {
                 });
             }
             Action::RefreshMods => self.refresh_mods(true, false),
+            Action::FindHubMods => self.fetch_hub(),
+            Action::HubAuto(on) => {
+                self.cfg.auto_add_mods = on;
+                self.cfg.save();
+                if on {
+                    self.fetch_hub();
+                }
+            }
             Action::Reset => {
                 // Settings only: what is installed, the game folder, saves and ports stay.
                 let keep = Config {
@@ -4371,6 +4474,8 @@ struct ModRow {
     url: Option<String>,
     requires: Vec<String>,
     multiplayer: bool,
+    /// From the community list, with the builds players said it works on.
+    hub: Option<Vec<String>>,
 }
 
 /// An on/off switch.
@@ -4406,8 +4511,8 @@ impl App {
     }
 
     fn mod_rows(&self) -> Vec<ModRow> {
-        let mut rows: Vec<ModRow> = mods::MODS
-            .iter()
+        let mut rows: Vec<ModRow> = mods::all()
+            .into_iter()
             .map(|d| ModRow {
                 id: d.id.into(),
                 name: d.name.into(),
@@ -4416,12 +4521,13 @@ impl App {
                 tagline: d.tagline.into(),
                 about: d.about.into(),
                 key: d.key.into(),
-                families: Some(d.families()),
+                families: (!mods::is_hub(d)).then(|| d.families()),
                 loader: d.loader,
                 custom: false,
                 url: Some(d.url()),
                 requires: d.requires.iter().map(|r| r.to_string()).collect(),
                 multiplayer: d.multiplayer,
+                hub: mods::is_hub(d).then(|| mods::hub_works(&self.cfg, d.id)),
             })
             .collect();
         rows.extend(self.cfg.custom_mods.iter().map(|m| ModRow {
@@ -4438,6 +4544,7 @@ impl App {
             url: None,
             requires: vec![],
             multiplayer: false,
+            hub: None,
         }));
         rows
     }
@@ -4505,8 +4612,9 @@ impl App {
                 _ => true,
             })
             .collect();
+        let (hub, shown): (Vec<ModRow>, Vec<ModRow>) = shown.into_iter().partition(|r| r.hub.is_some());
         let (multi, single): (Vec<ModRow>, Vec<ModRow>) = shown.into_iter().partition(|r| r.multiplayer);
-        if single.is_empty() && multi.is_empty() {
+        if single.is_empty() && multi.is_empty() && hub.is_empty() {
             ui.label(RichText::new("Nothing here yet.").color(DIM));
         }
         self.mod_grid(ui, single, actions);
@@ -4530,12 +4638,60 @@ impl App {
             ui.add_space(14.0);
             self.mod_grid(ui, multi, actions);
         }
+
+        // Community mods: listed by players on PortWatch VI.
+        ui.add_space(10.0);
+        card(CARD).inner_margin(Margin::same(22)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Community mods").font(heading(24.0)).color(TEXT));
+                pill(ui, &format!("{} FROM PORTWATCH VI", self.cfg.hub_mods.len()), TEAL);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.hub_busy {
+                        ui.spinner();
+                    } else if ui.button("⟳  Look for new mods").on_hover_text("Reads PortWatch VI's mod list again").clicked() {
+                        actions.push(Action::FindHubMods);
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(
+                    "Mods players list on PortWatch VI, added here by themselves as new ones appear. PortHub only takes open-source \
+                     mods with a release that are copied into the mods folder, but nobody at PortHub has checked them: read their page first.",
+                )
+                .color(TEXT),
+            );
+            ui.horizontal_wrapped(|ui| {
+                let mut auto = self.cfg.auto_add_mods;
+                if ui.checkbox(&mut auto, "Add new community mods by themselves").changed() {
+                    actions.push(Action::HubAuto(auto));
+                }
+                ui.hyperlink_to(RichText::new("PortWatch VI ↗").color(TEAL), mods::HUB_PAGE);
+            });
+            if let Some(e) = &self.hub_error {
+                ui.label(RichText::new(format!("The list could not be read: {e}")).color(YELLOW).size(12.5));
+            }
+            if self.cfg.hub_mods.len() > 6 {
+                ui.add_space(4.0);
+                ui.add(egui::TextEdit::singleline(&mut self.hub_search).hint_text("🔍  Search community mods").desired_width(280.0));
+            }
+        });
+        ui.add_space(14.0);
+        let q = self.hub_search.trim().to_lowercase();
+        let hub: Vec<ModRow> = hub
+            .into_iter()
+            .filter(|r| q.is_empty() || r.name.to_lowercase().contains(&q) || r.about.to_lowercase().contains(&q) || r.by.to_lowercase().contains(&q))
+            .collect();
+        if hub.is_empty() && !self.cfg.hub_mods.is_empty() {
+            ui.label(RichText::new("No community mod matches.").color(DIM));
+        }
+        self.mod_grid(ui, hub, actions);
     }
 
     /// Settings a multiplayer mod reads when the game starts (none yet).
     /// Multiplayer: which mod, which port, and which server to join.
     fn mp_settings(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let all: Vec<&'static mods::ModDef> = mods::MODS.iter().filter(|m| m.multiplayer).collect();
+        let all: Vec<&'static mods::ModDef> = mods::all().into_iter().filter(|m| m.multiplayer).collect();
         if !all.iter().any(|m| m.id == self.cfg.mp_mod) {
             ui.add_space(8.0);
             ui.label(RichText::new("Choose the multiplayer mod you want to play with:").color(TEXT).strong());
@@ -4784,6 +4940,9 @@ impl App {
                 if r.custom {
                     pill(ui, "Added by you", PURPLE);
                 }
+                if r.hub.is_some() {
+                    pill(ui, "Community · not reviewed", YELLOW);
+                }
                 if let Some(j) = &job {
                     let pct = if j.total > 0 { format!(" {} %", j.done * 100 / j.total) } else { String::new() };
                     pill(ui, &format!("{}{pct}", if j.stage.is_empty() { "Starting" } else { &j.stage }), ORANGE);
@@ -4807,6 +4966,9 @@ impl App {
             }
             if let Some(f) = &r.families {
                 facts.push(format!("For {}", f.iter().map(|x| x.label()).collect::<Vec<_>>().join(", ")));
+            }
+            if let Some(w) = &r.hub {
+                facts.push(if w.is_empty() { "No player reports yet: try it on a test profile".into() } else { format!("Players say it works on {}", w.join(", ")) });
             }
             if !facts.is_empty() {
                 ui.label(RichText::new(facts.join("  ·  ")).color(DIM).size(12.0));

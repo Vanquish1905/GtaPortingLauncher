@@ -120,6 +120,10 @@ pub struct Config {
     pub mp_server_name: String,
     pub mp_fingerprint: String,
     pub mp_mode: String,
+    /// Community mods from PortWatch VI's list, kept for offline starts.
+    pub hub_mods: Vec<crate::mods::HubMod>,
+    /// Adds new mods from the community list by itself.
+    pub auto_add_mods: bool,
     /// Look for port updates again while open, every this many hours (0: only at start).
     pub check_every_hours: u32,
     /// Take test builds unless a project says otherwise.
@@ -197,6 +201,8 @@ impl Default for Config {
             mp_server_name: String::new(),
             mp_fingerprint: String::new(),
             mp_mode: String::new(),
+            hub_mods: vec![],
+            auto_add_mods: true,
             check_every_hours: 6,
             prereleases_default: false,
             default_console: Console::Auto,

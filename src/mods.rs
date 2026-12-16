@@ -430,7 +430,195 @@ pub fn starter(cfg: &Config, id: &str) -> Option<PathBuf> {
 }
 
 pub fn get(id: &str) -> Option<&'static ModDef> {
-    MODS.iter().find(|m| m.id == id)
+    MODS.iter().find(|m| m.id == id).or_else(|| hub().iter().find(|m| m.id == id).copied())
+}
+
+/// Every mod PortHub knows: its own list, then the community ones.
+pub fn all() -> Vec<&'static ModDef> {
+    MODS.iter().chain(hub().iter().copied()).collect()
+}
+
+// ---- Community mods (PortWatch VI's list) ----
+
+/// PortWatch VI: the players' list of port mods, with the builds each was
+/// reported working on.
+pub const HUB_URL: &str = "https://raw.githubusercontent.com/4lwayz/portwatch-vi/main/data/mods.json";
+pub const HUB_PAGE: &str = "https://github.com/4lwayz/portwatch-vi";
+
+/// A mod taken from the community list. Only open-source mods with a
+/// release, not archived, and of a kind that is copied into the mods folder
+/// (no launchers, loaders or multiplayer, which PortHub lists itself).
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct HubMod {
+    pub id: String,
+    pub name: String,
+    pub owner: String,
+    pub repo: String,
+    pub licence: String,
+    pub about: String,
+    pub category: String,
+    /// Builds players said it works on (names as PortWatch gives them).
+    pub works: Vec<String>,
+    pub stars: u64,
+}
+
+static HUB: std::sync::RwLock<Vec<&'static ModDef>> = std::sync::RwLock::new(Vec::new());
+
+fn hub() -> Vec<&'static ModDef> {
+    HUB.read().map(|h| h.clone()).unwrap_or_default()
+}
+
+/// A mod from the community list (not checked by PortHub's maintainers).
+pub fn is_hub(def: &ModDef) -> bool {
+    def.id.starts_with("hub-")
+}
+
+/// Any port: the list says which builds players tried it on.
+static HUB_VARIANTS: &[Variant] = &[Variant {
+    families: &[Victory, Larp, Vodka, Darner, Ocean],
+    rules: &["+.zip", "-source", "-linux", "-macos", "-src."],
+    puts: &[],
+    fallback: &[],
+}];
+
+fn leak(s: &str) -> &'static str {
+    Box::leak(s.to_string().into_boxed_str())
+}
+
+/// Makes the community mods known (kept for the session; a changed entry
+/// replaces the old one).
+pub fn register(list: &[HubMod]) {
+    let Ok(mut h) = HUB.write() else { return };
+    for m in list {
+        let id = format!("hub-{}", m.id);
+        if MODS.iter().any(|d| d.id == id) {
+            continue;
+        }
+        let same = |d: &&ModDef| d.name == m.name && d.owner == m.owner && d.repo == m.repo && d.about == m.about;
+        if h.iter().any(|d| d.id == id && same(d)) {
+            continue;
+        }
+        let def: &'static ModDef = Box::leak(Box::new(ModDef {
+            id: leak(&id),
+            name: leak(&m.name),
+            owner: leak(&m.owner),
+            repo: leak(&m.repo),
+            host: Host::GitHub,
+            license: leak(&m.licence),
+            tagline: leak(&format!("Community mod ({})", m.category)),
+            about: leak(&m.about),
+            key: "",
+            variants: HUB_VARIANTS,
+            requires: &[],
+            conflicts: &[],
+            loader: false,
+            multiplayer: false,
+            self_updates: false,
+            starter: None,
+        }));
+        match h.iter_mut().find(|d| d.id == id) {
+            Some(d) => *d = def,
+            None => h.push(def),
+        }
+    }
+}
+
+/// The builds a community mod was reported working on.
+pub fn hub_works(cfg: &Config, id: &str) -> Vec<String> {
+    cfg.hub_mods.iter().find(|m| format!("hub-{}", m.id) == id).map(|m| m.works.clone()).unwrap_or_default()
+}
+
+fn open_licence(l: &str) -> bool {
+    let l = l.trim().to_ascii_uppercase();
+    ["MIT", "GPL", "LGPL", "AGPL", "APACHE", "MPL", "BSD", "0BSD", "ISC", "ZLIB", "UNLICENSE", "CC0", "BSL-1.0", "WTFPL"]
+        .iter()
+        .any(|o| l.starts_with(o))
+}
+
+fn clean(s: &str, max: usize) -> String {
+    let s: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}...", s[..i].trim_end()),
+        None => s,
+    }
+}
+
+fn good_part(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 100 && s != "." && s != ".." && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// The mods of PortWatch VI's list PortHub can install: open source, with
+/// a release, not archived, copied into the mods folder, and not one PortHub
+/// already lists. Most stars first.
+pub fn from_portwatch(v: &serde_json::Value) -> Vec<HubMod> {
+    let mut out: Vec<HubMod> = vec![];
+    for m in v.get("mods").and_then(|m| m.as_array()).into_iter().flatten() {
+        let s = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let gh = m.get("gh").cloned().unwrap_or_default();
+        let category = s(m, "category").to_ascii_lowercase();
+        if !["fun", "other", "menus", "graphics"].contains(&category.as_str()) {
+            continue;
+        }
+        let licence = s(&gh, "licence");
+        if !open_licence(&licence) || gh.get("archived").and_then(|a| a.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        if gh.get("release").is_none_or(|r| r.is_null()) {
+            continue;
+        }
+        let full = s(m, "repo");
+        let Some((owner, repo)) = full.trim().trim_end_matches('/').split_once('/') else { continue };
+        if !good_part(owner) || !good_part(repo) {
+            continue;
+        }
+        // Nothing that reaches Rockstar's or Xbox's services.
+        let words = format!("{full} {} {}", s(m, "name"), s(&gh, "lead")).to_ascii_lowercase();
+        if ["xbox", "rockstar", "social club", "psn"].iter().any(|w| words.contains(w)) {
+            continue;
+        }
+        let known = |d: &ModDef| d.owner.eq_ignore_ascii_case(owner) && d.repo.eq_ignore_ascii_case(repo);
+        if MODS.iter().any(known) {
+            continue;
+        }
+        let id: String = s(m, "id").to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(48).collect();
+        if id.is_empty() || out.iter().any(|o| o.id == id || (o.owner.eq_ignore_ascii_case(owner) && o.repo.eq_ignore_ascii_case(repo))) {
+            continue;
+        }
+        let name = clean(&s(m, "name"), 60);
+        let lead = clean(&s(&gh, "lead"), 300);
+        let about = if lead.is_empty() { clean(&s(&gh, "description"), 300) } else { lead };
+        let mut works: Vec<String> = vec![];
+        for w in m.get("works").and_then(|w| w.as_array()).into_iter().flatten() {
+            let yes = w.get("yes").and_then(|x| x.as_u64()).unwrap_or(0);
+            let n = clean(&s(w, "name"), 40);
+            if yes > 0 && !n.is_empty() && !works.contains(&n) {
+                works.push(n);
+            }
+        }
+        out.push(HubMod {
+            name: if name.is_empty() { repo.to_string() } else { name },
+            id,
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            licence: clean(&licence, 30),
+            about,
+            category,
+            works,
+            stars: gh.get("stars").and_then(|x| x.as_u64()).unwrap_or(0),
+        });
+    }
+    out.sort_by(|a, b| b.stars.cmp(&a.stars).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    out.truncate(200);
+    out
+}
+
+/// Fetches the community list (on a worker thread).
+pub fn fetch_hub() -> Result<Vec<HubMod>, String> {
+    let v = github::get_json(HUB_URL, 8 << 20)?;
+    let list = from_portwatch(&v);
+    if list.is_empty() { Err("The community mod list was empty.".into()) } else { Ok(list) }
 }
 
 /// A mod PortHub has fetched: one folder per download (variant).
@@ -543,6 +731,13 @@ pub fn install(def: &ModDef, releases: &[Release], progress: &Shared) -> Result<
                 let _ = fs::remove_dir_all(&staging);
                 return Err(e);
             }
+        }
+        if is_hub(def) && custom_anchor(&out).is_none() {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!(
+                "{}'s release {} has no .asi or .dll to put in the mods folder: install it by hand from its page.",
+                def.name, rel.tag_name
+            ));
         }
         for anchor in v.puts.iter().filter(|p| !p.optional).map(|p| p.anchor).chain(def.starter) {
             if install::find_program(&out, &[anchor]).is_none() {
@@ -768,6 +963,14 @@ fn list_files(cfg: &Config, id: &str, t: &Target) -> Result<Vec<(PathBuf, PathBu
         return Ok(out);
     };
     let (dir, puts) = parts(cfg, def, t.family)?;
+    if is_hub(def) {
+        // A community mod: its shallowest .dll/.asi and all beside it.
+        let anchor = custom_anchor(&dir).ok_or_else(|| format!("{}'s files are gone: download it again.", def.name))?;
+        let mut list = vec![];
+        walk(anchor.parent().unwrap_or(&dir), Path::new(""), &mut list);
+        out.extend(list.into_iter().map(|(s, r)| (s, t.mods_dir.join(r))));
+        return Ok(out);
+    }
     for p in puts {
         let Some(anchor) = install::find_program(&dir, &[p.anchor]) else {
             if p.optional {
@@ -1263,6 +1466,118 @@ mod tests {
         assert!(install::find_program(dir, &["ViceLink.dll"]).is_some());
         assert!(install::find_program(dir, &["cloudflared.exe"]).is_none());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn portwatch_list_takes_only_safe_mods() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"mods":[
+            {"id":"good-mod","name":"Good\u0007 Mod","repo":"alice/good-mod","category":"fun",
+             "works":[{"build":"cnf","name":"LarpCity","yes":2},{"build":"vodka","name":"Vodka","yes":0}],
+             "gh":{"lead":"Does a good thing.","licence":"MIT","stars":5,"archived":false,"release":{"tag":"v1"}}},
+            {"id":"no-licence","name":"X","repo":"bob/x","category":"fun","gh":{"licence":"No licence","release":{"tag":"v1"}}},
+            {"id":"custom","name":"X","repo":"bob/y","category":"fun","gh":{"licence":"Custom licence","release":{"tag":"v1"}}},
+            {"id":"no-release","name":"X","repo":"bob/z","category":"fun","gh":{"licence":"MIT","release":null}},
+            {"id":"archived","name":"X","repo":"bob/w","category":"fun","gh":{"licence":"MIT","archived":true,"release":{"tag":"v1"}}},
+            {"id":"launcher","name":"X","repo":"bob/l","category":"launchers","gh":{"licence":"MIT","release":{"tag":"v1"}}},
+            {"id":"mp","name":"X","repo":"bob/m","category":"multiplayer","gh":{"licence":"GPL-3.0","release":{"tag":"v1"}}},
+            {"id":"hook","name":"X","repo":"bob/h","category":"hooks","gh":{"licence":"GPL-3.0","release":{"tag":"v1"}}},
+            {"id":"listed","name":"Kerosene","repo":"acdevkit/kerosene","category":"menus","gh":{"licence":"MIT","release":{"tag":"v1"}}},
+            {"id":"sync","name":"Save Sync","repo":"bob/xbox-save-sync","category":"other","gh":{"licence":"GPL-3.0","release":{"tag":"v1"}}},
+            {"id":"bad-repo","name":"X","repo":"../etc","category":"fun","gh":{"licence":"MIT","release":{"tag":"v1"}}},
+            {"id":"menu","name":"A Menu","repo":"carol/menu","category":"menus","gh":{"description":"A menu.","licence":"GPL-3.0","stars":9,"release":{"tag":"v2"}}}
+            ]}"#,
+        )
+        .unwrap();
+        let got = from_portwatch(&v);
+        let ids: Vec<&str> = got.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["menu", "good-mod"], "most stars first, unsafe ones left out");
+        let g = &got[1];
+        assert_eq!((g.owner.as_str(), g.repo.as_str(), g.name.as_str()), ("alice", "good-mod", "Good Mod"));
+        assert_eq!(g.works, ["LarpCity"], "only builds someone said yes to");
+        assert_eq!(got[0].about, "A menu.");
+
+        register(&got);
+        let d = get("hub-good-mod").unwrap();
+        assert!(is_hub(d) && !d.multiplayer && !d.loader);
+        assert_eq!(d.url(), "https://github.com/alice/good-mod");
+        assert!(all().iter().any(|m| m.id == "hub-menu"));
+        // Registering again does not add twice.
+        register(&got);
+        assert_eq!(all().iter().filter(|m| m.id == "hub-menu").count(), 1);
+    }
+
+    #[test]
+    fn a_community_mod_installs_its_asi_and_files_beside_it() {
+        use std::io::{BufRead, BufReader, Write};
+        let _lock = config::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("porthub-hub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // SAFETY: tests touching the environment hold ENV_LOCK.
+        unsafe {
+            std::env::set_var("LOCALAPPDATA", root.join("local"));
+            std::env::set_var("HOME", root.join("home"));
+        }
+        let zip_of = |files: &[&str]| {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for f in files {
+                zip.start_file(*f, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(b"x").unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        let good = zip_of(&["Cool/README.md", "Cool/mods/cool.asi", "Cool/mods/cool.ini"]);
+        let bad = zip_of(&["Cool/README.md", "Cool/setup.ps1"]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (g2, b2) = (good.clone(), bad.clone());
+        std::thread::spawn(move || {
+            for conn in listener.incoming().take(2) {
+                let mut conn = conn.unwrap();
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                loop {
+                    let mut l = String::new();
+                    reader.read_line(&mut l).unwrap();
+                    if l.trim().is_empty() {
+                        break;
+                    }
+                }
+                let body = if first.contains("bad") { &b2 } else { &g2 };
+                write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+                conn.write_all(body).unwrap();
+            }
+        });
+        register(&[
+            HubMod { id: "cool".into(), name: "Cool".into(), owner: "a".into(), repo: "cool".into(), licence: "MIT".into(), ..Default::default() },
+            HubMod { id: "bad".into(), name: "Bad".into(), owner: "a".into(), repo: "bad".into(), licence: "MIT".into(), ..Default::default() },
+        ]);
+        let rel = |name: &str, len: usize| Release {
+            tag_name: "v1".into(),
+            assets: vec![
+                Asset { name: "Source-code.zip".into(), browser_download_url: format!("http://127.0.0.1:{port}/src"), size: 1, digest: None },
+                Asset { name: name.into(), browser_download_url: format!("http://127.0.0.1:{port}/{name}"), size: len as u64, digest: None },
+            ],
+            ..serde_json::from_str(r#"{"tag_name":"x"}"#).unwrap()
+        };
+        let got = install(get("hub-cool").unwrap(), &[rel("cool-v1.zip", good.len())], &Default::default()).unwrap();
+        let anchor = custom_anchor(&got.dirs[0]).unwrap();
+        assert_eq!(anchor.file_name().unwrap(), "cool.asi");
+        assert!(anchor.with_file_name("cool.ini").is_file());
+        let err = install(get("hub-bad").unwrap(), &[rel("bad-v1.zip", bad.len())], &Default::default()).unwrap_err();
+        assert!(err.contains("no .asi or .dll"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "reads PortWatch VI over the network"]
+    fn live_hub() {
+        let list = fetch_hub().unwrap();
+        for m in &list {
+            println!("{} | {}/{} | {} | {} | {:?}", m.id, m.owner, m.repo, m.category, m.licence, m.works);
+        }
+        assert!(list.len() > 10);
     }
 
     #[test]
