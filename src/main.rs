@@ -4430,7 +4430,11 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 if !r.license.is_empty() {
                     pill(ui, &r.license, TEAL);
-                    pill(ui, "Story mode only", ORANGE);
+                    if r.multiplayer {
+                        pill(ui, "Player-run servers", PURPLE);
+                    } else {
+                        pill(ui, "Story mode only", ORANGE);
+                    }
                 }
                 if r.loader {
                     pill(ui, "Loader", PURPLE);
