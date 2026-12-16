@@ -102,6 +102,9 @@ pub struct ModDef {
     pub multiplayer: bool,
     /// Updates its own files in the port (PortHub then leaves its copy there).
     pub self_updates: bool,
+    /// A program in its download that starts the game itself, connected (the
+    /// mod puts its own files in only while the game runs).
+    pub starter: Option<&'static str>,
 }
 
 impl ModDef {
@@ -180,10 +183,11 @@ pub static MODS: &[ModDef] = &[
             },
         ],
         requires: &[],
-        conflicts: &["vicehook"],
+        conflicts: &["vicehook", "vimp"],
         loader: false,
         multiplayer: false,
         self_updates: false,
+        starter: None,
     },
     ModDef {
         id: "vicehook",
@@ -203,10 +207,11 @@ pub static MODS: &[ModDef] = &[
             puts: &[put("ViceHook.dll", Take::File, To::Mods("")), maybe("ViceMenu.asi", Take::File, To::Mods(""))],
         }],
         requires: &[],
-        conflicts: &["kerosene"],
+        conflicts: &["kerosene", "vimp"],
         loader: false,
         multiplayer: false,
         self_updates: false,
+        starter: None,
     },
     ModDef {
         id: "worldsmith",
@@ -229,6 +234,7 @@ pub static MODS: &[ModDef] = &[
         loader: false,
         multiplayer: false,
         self_updates: false,
+        starter: None,
     },
     ModDef {
         id: "vise",
@@ -252,6 +258,7 @@ pub static MODS: &[ModDef] = &[
         loader: false,
         multiplayer: false,
         self_updates: false,
+        starter: None,
     },
     ModDef {
         id: "modsdk",
@@ -274,6 +281,7 @@ pub static MODS: &[ModDef] = &[
         loader: true,
         multiplayer: false,
         self_updates: false,
+        starter: None,
     },
     ModDef {
         id: "sdk-trainer",
@@ -296,6 +304,7 @@ pub static MODS: &[ModDef] = &[
         loader: false,
         multiplayer: false,
         self_updates: false,
+        starter: None,
     },
     ModDef {
         id: "vicelink",
@@ -316,10 +325,11 @@ pub static MODS: &[ModDef] = &[
             puts: &[put("ViceLink.dll", Take::Siblings, To::Mods("")), maybe("cloudflared.exe", Take::File, To::Mods("ViceLink"))],
         }],
         requires: &[],
-        conflicts: &["revivedmp", "sixm"],
+        conflicts: &["revivedmp", "sixm", "vimp"],
         loader: false,
         multiplayer: true,
         self_updates: false,
+        starter: None,
     },
     ModDef {
         id: "revivedmp",
@@ -341,10 +351,11 @@ pub static MODS: &[ModDef] = &[
             puts: &[put("revived-*-lan.dll", Take::File, To::Mods(""))],
         }],
         requires: &[],
-        conflicts: &["vicelink", "sixm"],
+        conflicts: &["vicelink", "sixm", "vimp"],
         loader: false,
         multiplayer: true,
         self_updates: false,
+        starter: None,
     },
     ModDef {
         id: "sixm",
@@ -366,12 +377,42 @@ pub static MODS: &[ModDef] = &[
             puts: &[put("sixm.dll", Take::File, To::Mods("")), put("sixm_host.dll", Take::File, To::Mods(""))],
         }],
         requires: &[],
-        conflicts: &["vicelink", "revivedmp"],
+        conflicts: &["vicelink", "revivedmp", "vimp"],
         loader: false,
         multiplayer: true,
         self_updates: true,
+        starter: None,
+    },
+    ModDef {
+        id: "vimp",
+        name: "VI:MP",
+        owner: "VI-MP",
+        repo: "VI-MP",
+        host: Host::GitHub,
+        license: "GPL-3.0",
+        tagline: "Multiplayer: dedicated servers with FiveM-style resources",
+        about: "An open-source multiplayer mode with dedicated servers, official ones included, that run resources \
+                like FiveM's (Lua, chat, voice, player list on F3). PortHub starts the game through VI:MP's own \
+                vimp.exe, which puts its client into the port only while the game runs and takes it out after. \
+                Free roam starts from a save of VI:MP's own, so your story save is not touched. It never connects \
+                to Rockstar's or Xbox's services.",
+        key: "F2 (settings), F3 (players)",
+        variants: &[Variant { families: &[Larp, Vodka, Victory, Darner], rules: &["+vi-mp-v", "+-windows-x64", "+.zip", "-runtimes"], puts: &[] }],
+        requires: &[],
+        // It brings its own ViceHook.
+        conflicts: &["vicelink", "revivedmp", "sixm", "kerosene", "vicehook"],
+        loader: false,
+        multiplayer: true,
+        self_updates: false,
+        starter: Some("vimp.exe"),
     },
 ];
+
+/// The program a mod starts the game through, in its download.
+pub fn starter(cfg: &Config, id: &str) -> Option<PathBuf> {
+    let name = get(id)?.starter?;
+    cfg.mods.get(id)?.dirs.iter().filter(|d| !d.as_os_str().is_empty()).find_map(|d| install::find_program(d, &[name]))
+}
 
 pub fn get(id: &str) -> Option<&'static ModDef> {
     MODS.iter().find(|m| m.id == id)
@@ -473,7 +514,7 @@ pub fn install(def: &ModDef, releases: &[Release], progress: &Shared) -> Result<
                 return Err(e);
             }
         }
-        for anchor in v.puts.iter().filter(|p| !p.optional).map(|p| p.anchor) {
+        for anchor in v.puts.iter().filter(|p| !p.optional).map(|p| p.anchor).chain(def.starter) {
             if install::find_program(&out, &[anchor]).is_none() {
                 let _ = fs::remove_dir_all(&staging);
                 return Err(format!(
@@ -1152,6 +1193,7 @@ mod tests {
                     assert!(m.conflicts.contains(&o.id), "{} and {} can be paired together", m.id, o.id);
                 }
             }
+            assert!(m.starter.is_none() || m.variants.iter().all(|v| v.puts.is_empty()), "{} both copies and starts", m.id);
         }
     }
 
