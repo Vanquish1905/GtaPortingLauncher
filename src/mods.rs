@@ -100,6 +100,8 @@ pub struct ModDef {
     pub loader: bool,
     /// Plays with other people (listed under Multiplayer).
     pub multiplayer: bool,
+    /// Updates its own files in the port (PortHub then leaves its copy there).
+    pub self_updates: bool,
 }
 
 impl ModDef {
@@ -181,6 +183,7 @@ pub static MODS: &[ModDef] = &[
         conflicts: &["vicehook"],
         loader: false,
         multiplayer: false,
+        self_updates: false,
     },
     ModDef {
         id: "vicehook",
@@ -203,6 +206,7 @@ pub static MODS: &[ModDef] = &[
         conflicts: &["kerosene"],
         loader: false,
         multiplayer: false,
+        self_updates: false,
     },
     ModDef {
         id: "worldsmith",
@@ -224,6 +228,7 @@ pub static MODS: &[ModDef] = &[
         conflicts: &[],
         loader: false,
         multiplayer: false,
+        self_updates: false,
     },
     ModDef {
         id: "vise",
@@ -246,6 +251,7 @@ pub static MODS: &[ModDef] = &[
         conflicts: &[],
         loader: false,
         multiplayer: false,
+        self_updates: false,
     },
     ModDef {
         id: "modsdk",
@@ -267,6 +273,7 @@ pub static MODS: &[ModDef] = &[
         conflicts: &[],
         loader: true,
         multiplayer: false,
+        self_updates: false,
     },
     ModDef {
         id: "sdk-trainer",
@@ -288,6 +295,7 @@ pub static MODS: &[ModDef] = &[
         conflicts: &[],
         loader: false,
         multiplayer: false,
+        self_updates: false,
     },
     ModDef {
         id: "vicelink",
@@ -308,9 +316,10 @@ pub static MODS: &[ModDef] = &[
             puts: &[put("ViceLink.dll", Take::Siblings, To::Mods("")), maybe("cloudflared.exe", Take::File, To::Mods("ViceLink"))],
         }],
         requires: &[],
-        conflicts: &["revivedmp"],
+        conflicts: &["revivedmp", "sixm"],
         loader: false,
         multiplayer: true,
+        self_updates: false,
     },
     ModDef {
         id: "revivedmp",
@@ -332,9 +341,35 @@ pub static MODS: &[ModDef] = &[
             puts: &[put("revived-*-lan.dll", Take::File, To::Mods(""))],
         }],
         requires: &[],
-        conflicts: &["vicelink"],
+        conflicts: &["vicelink", "sixm"],
         loader: false,
         multiplayer: true,
+        self_updates: false,
+    },
+    ModDef {
+        id: "sixm",
+        name: "SixM",
+        owner: "traidy2222",
+        repo: "FasterMP",
+        host: Host::GitHub,
+        license: "GPL-3.0",
+        tagline: "Multiplayer: public servers with free roam, roleplay and story mode",
+        about: "An open-source multiplayer mod with a public server list: free roam, roleplay and story-mode servers \
+                that players host, each running its own game mode. Join one from PortHub's list, or press F8 in the \
+                game for its server browser. Servers are checked by their certificate fingerprint. It updates itself \
+                in the port, and never connects to Rockstar's or Xbox's services. Not for CNF larp or Gimzzy, which \
+                load no mods.",
+        key: "F8",
+        variants: &[Variant {
+            families: &[Larp, Vodka, Darner, Victory, Ocean],
+            rules: &["+sixm-mod-", "+.zip"],
+            puts: &[put("sixm.dll", Take::File, To::Mods("")), put("sixm_host.dll", Take::File, To::Mods(""))],
+        }],
+        requires: &[],
+        conflicts: &["vicelink", "revivedmp"],
+        loader: false,
+        multiplayer: true,
+        self_updates: true,
     },
 ];
 
@@ -438,12 +473,12 @@ pub fn install(def: &ModDef, releases: &[Release], progress: &Shared) -> Result<
                 return Err(e);
             }
         }
-        for p in v.puts.iter().filter(|p| !p.optional) {
-            if install::find_program(&out, &[p.anchor]).is_none() {
+        for anchor in v.puts.iter().filter(|p| !p.optional).map(|p| p.anchor) {
+            if install::find_program(&out, &[anchor]).is_none() {
                 let _ = fs::remove_dir_all(&staging);
                 return Err(format!(
                     "{}'s release {} does not hold {}: it may have changed how it ships. Nothing was changed.",
-                    def.name, rel.tag_name, p.anchor
+                    def.name, rel.tag_name, anchor
                 ));
             }
         }
@@ -816,6 +851,10 @@ pub fn apply_to(cfg: &mut Config, key: &str, inst: &Installed, list: &[String]) 
                 }
                 continue;
             }
+            // A mod that updated itself in the port: leave its newer copy.
+            if ours.is_some() && get(id).is_some_and(|d| d.self_updates) {
+                continue;
+            }
             // A mod's own settings file it rewrote: leave the player's.
             if ours.is_some() && dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("ini") || e.eq_ignore_ascii_case("json") || e.eq_ignore_ascii_case("toml")) {
                 continue;
@@ -864,8 +903,9 @@ pub fn apply_to(cfg: &mut Config, key: &str, inst: &Installed, list: &[String]) 
 
 fn remove_placed(e: &Placed, t: &Target) {
     let same = install::hash_file(&e.dest).is_ok_and(|h| h == e.sha256);
-    // A file the mod rewrote (its settings) stays for the player.
-    if !same {
+    // A file the mod rewrote (its settings) stays for the player; a mod that
+    // updates itself goes whatever its version.
+    if !same && !get(&e.mod_id).is_some_and(|d| d.self_updates) {
         return;
     }
     let _ = fs::remove_file(&e.dest);
@@ -1056,6 +1096,46 @@ mod tests {
     }
 
     #[test]
+    fn sixm_keeps_the_copy_it_updated_itself() {
+        let _lock = config::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("porthub-sixm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // SAFETY: tests touching the environment hold ENV_LOCK.
+        unsafe {
+            std::env::set_var("LOCALAPPDATA", root.join("local"));
+            std::env::set_var("HOME", root.join("home"));
+        }
+        let v = get("sixm").unwrap();
+        assert!(matches("sixm-mod-p11.zip", v.variants[0].rules));
+        assert!(!matches("sixm-server-p11.zip", v.variants[0].rules));
+        assert!(!matches("SixM-Windows-Launcher.zip", v.variants[0].rules));
+        let port = root.join("port");
+        fs::create_dir_all(port.join("bin")).unwrap();
+        fs::write(port.join("bin").join("larp.exe"), b"exe").unwrap();
+        fs::write(port.join("series-s.cmd"), b"@echo off").unwrap();
+        let kit = root.join("dl");
+        fs::create_dir_all(&kit).unwrap();
+        fs::write(kit.join("sixm.dll"), b"v1").unwrap();
+        fs::write(kit.join("sixm_host.dll"), b"host").unwrap();
+        let mut cfg = Config::default();
+        cfg.mods.insert("sixm".into(), ModInstalled { tag: "p11".into(), dirs: vec![kit.clone()], ..Default::default() });
+        let inst = Installed { tag: "v1".into(), dir: port.clone(), asset: "x.zip".into(), sha256: String::new(), verified: false, installed_at: 0 };
+        let list = vec!["sixm".to_string()];
+        apply_to(&mut cfg, "larpcity", &inst, &list).unwrap();
+        let dll = port.join("mods").join("sixm.dll");
+        assert_eq!(fs::read(&dll).unwrap(), b"v1");
+        assert!(port.join("mods").join("sixm_host.dll").is_file());
+        // SixM updates itself in the game; the next start keeps that copy.
+        fs::write(&dll, b"v2").unwrap();
+        apply_to(&mut cfg, "larpcity", &inst, &list).unwrap();
+        assert_eq!(fs::read(&dll).unwrap(), b"v2");
+        // Unpaired, it still goes.
+        apply_to(&mut cfg, "larpcity", &inst, &[]).unwrap();
+        assert!(!dll.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn every_mod_is_well_formed() {
         for m in MODS {
             assert!(!m.variants.is_empty(), "{}", m.id);
@@ -1064,6 +1144,13 @@ mod tests {
             }
             for c in m.conflicts {
                 assert!(get(c).is_some(), "{} conflicts with unknown {c}", m.id);
+                assert!(get(c).unwrap().conflicts.contains(&m.id), "{c} doesn't list {} back", m.id);
+            }
+            // One multiplayer mod per port.
+            if m.multiplayer {
+                for o in MODS.iter().filter(|o| o.multiplayer && o.id != m.id) {
+                    assert!(m.conflicts.contains(&o.id), "{} and {} can be paired together", m.id, o.id);
+                }
             }
         }
     }
