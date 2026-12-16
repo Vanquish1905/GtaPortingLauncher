@@ -113,6 +113,13 @@ pub struct Config {
     /// under. Its password is never saved.
     pub mp_server: String,
     pub mp_name: String,
+    /// The multiplayer mod the player chose, and the port they play it on.
+    pub mp_mod: String,
+    pub mp_port: String,
+    /// The chosen server as its list gave it (SixM checks the fingerprint).
+    pub mp_server_name: String,
+    pub mp_fingerprint: String,
+    pub mp_mode: String,
     /// Look for port updates again while open, every this many hours (0: only at start).
     pub check_every_hours: u32,
     /// Take test builds unless a project says otherwise.
@@ -185,6 +192,11 @@ impl Default for Config {
             skip_self_build: 0,
             mp_server: String::new(),
             mp_name: String::new(),
+            mp_mod: String::new(),
+            mp_port: String::new(),
+            mp_server_name: String::new(),
+            mp_fingerprint: String::new(),
+            mp_mode: String::new(),
             check_every_hours: 6,
             prereleases_default: false,
             default_console: Console::Auto,

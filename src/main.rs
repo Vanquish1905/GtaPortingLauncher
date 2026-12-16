@@ -19,6 +19,7 @@ mod profiles;
 mod ranking;
 mod saves;
 mod selfupdate;
+mod servers;
 mod shell;
 mod storage;
 mod testsaves;
@@ -68,6 +69,8 @@ enum Msg {
     PackDone(Result<Profile, String>),
     PackShared(Result<String, String>),
     Ranking(Result<Vec<ranking::Entry>, String>),
+    /// A multiplayer mod's public server list.
+    Servers(String, Result<Vec<servers::Server>, String>),
 }
 
 /// What a storage task changed, for the settings to follow.
@@ -162,6 +165,10 @@ enum Action {
     RemoveMod(String),
     /// Pair (or unpair) a mod with a port.
     Pair(String, String, bool),
+    /// Multiplayer: use this mod, read its server list again, join a server.
+    MpPick(String),
+    MpRefresh,
+    MpJoin(Box<servers::Server>),
     AddModFile,
     RefreshMods,
     ToggleMod(String, bool),
@@ -242,6 +249,10 @@ struct App {
     asked_self: bool,
     /// ReVIvedMP's server password: kept in memory only, never written down.
     mp_password: String,
+    /// Each multiplayer mod's server list, as last read.
+    mp_lists: HashMap<String, MpList>,
+    mp_filter: String,
+    mp_direct: String,
     view: View,
     self_update: Option<Result<github::SelfUpdate, String>>,
     self_job: Option<install::Shared>,
@@ -287,6 +298,17 @@ struct App {
     ranking_busy: bool,
     ranking_sort: u8,
     ranking_filter: u8,
+}
+
+/// A multiplayer mod's public servers, as PortHub last read them.
+#[derive(Default)]
+struct MpList {
+    servers: Vec<servers::Server>,
+    /// The live list came in (else: the built-in official servers).
+    live: bool,
+    busy: bool,
+    error: Option<String>,
+    at: Option<Instant>,
 }
 
 /// A ReVIvedMP server as host:port (port 7777 when none is given), or None
@@ -411,6 +433,9 @@ impl App {
             offer_self: None,
             asked_self: false,
             mp_password: String::new(),
+            mp_lists: HashMap::new(),
+            mp_filter: String::new(),
+            mp_direct: String::new(),
             view: View::Projects,
             self_update: None,
             self_job: None,
@@ -547,6 +572,139 @@ impl App {
             let _ = tx.send(Msg::Ranking(ranking::fetch()));
             ctx.request_repaint();
         });
+    }
+
+    /// Reads a multiplayer mod's public server list in the background.
+    fn fetch_servers(&mut self, id: &str) {
+        if servers::list_url(id).is_none() {
+            return;
+        }
+        let l = self.mp_lists.entry(id.to_string()).or_default();
+        if l.busy {
+            return;
+        }
+        if !l.live && l.servers.is_empty() {
+            l.servers = servers::built_in(id);
+        }
+        l.busy = true;
+        let (tx, ctx, id) = (self.tx.clone(), self.ctx.clone(), id.to_string());
+        std::thread::spawn(move || {
+            let r = servers::fetch(&id);
+            let _ = tx.send(Msg::Servers(id, r));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Installed ports the chosen multiplayer mod runs on.
+    fn mp_ports(&self, id: &str) -> Vec<(&'static str, &'static str)> {
+        let Some(def) = mods::get(id) else { return vec![] };
+        catalog::all()
+            .into_iter()
+            .filter(|p| {
+                self.cfg.installed.get(p.id).and_then(mods::target).is_some_and(|t| def.variants.iter().any(|v| v.families.contains(&t.family)))
+            })
+            .map(|p| (p.id, p.name))
+            .collect()
+    }
+
+    /// Joins a server with the chosen multiplayer mod: pairs it with the
+    /// chosen port (instead of any other multiplayer mod there) and starts it.
+    fn mp_join(&mut self, s: servers::Server) {
+        let id = self.cfg.mp_mod.clone();
+        let Some(def) = mods::get(&id) else {
+            self.say("Choose a multiplayer mod first.", YELLOW);
+            return;
+        };
+        if !self.cfg.mods.contains_key(&id) {
+            self.say(format!("Downloading {} first: press Join again when it's done.", def.name), DIM);
+            self.start_mod_install(&id);
+            return;
+        }
+        let ports = self.mp_ports(&id);
+        if !ports.iter().any(|(p, _)| *p == self.cfg.mp_port) {
+            match ports.first() {
+                Some((p, _)) => self.cfg.mp_port = p.to_string(),
+                None => {
+                    self.say(format!("Install a port {} runs on first.", def.name), YELLOW);
+                    return;
+                }
+            }
+        }
+        let Some(addr) = servers::good_addr(&s.addr) else {
+            self.say("That server's address doesn't look right: use host:port.", YELLOW);
+            return;
+        };
+        if id == "sixm" && s.fingerprint.len() != 64 {
+            self.say("SixM checks every server by its fingerprint: pick one from the list.", YELLOW);
+            return;
+        }
+        if self.running.is_some() {
+            self.say("Close the game first.", YELLOW);
+            return;
+        }
+        self.cfg.mp_server = addr;
+        self.cfg.mp_server_name = s.name.clone();
+        self.cfg.mp_fingerprint = s.fingerprint.clone();
+        self.cfg.mp_mode = s.mode.word().into();
+        let port = self.cfg.mp_port.clone();
+        let list = self.cfg.pairs.entry(port.clone()).or_default();
+        list.retain(|m| *m != id && !def.conflicts.contains(&m.as_str()) && !mods::get(m).is_some_and(|d| d.multiplayer));
+        list.push(id.clone());
+        self.cfg.disabled_mods.retain(|m| *m != id);
+        self.cfg.save();
+        self.say(format!("Joining {} with {}...", s.name, def.name), GREEN);
+        self.play(&port, false, false);
+    }
+
+    /// Gets the chosen multiplayer mod ready to join the chosen server at this
+    /// start: variables for the game, and for VI:MP the program and arguments
+    /// the game is started through.
+    #[allow(clippy::type_complexity)]
+    fn mp_prepare(&self, paired: &[String], inst: &Installed, p: &Project, exe: &std::path::Path) -> (Vec<(String, String)>, Option<(PathBuf, Vec<String>)>, Option<String>) {
+        let Some(id) = paired.iter().find(|m| mods::get(m).is_some_and(|d| d.multiplayer)) else { return (vec![], None, None) };
+        let name = mods::get(id).map_or("", |d| d.name);
+        if *id != self.cfg.mp_mod || self.cfg.mp_server.trim().is_empty() {
+            return (vec![], None, (id == "vimp").then(|| format!("{name} joins a server only when you pick one under Mods, Multiplayer.")));
+        }
+        let server = servers::Server {
+            name: self.cfg.mp_server_name.clone(),
+            addr: self.cfg.mp_server.clone(),
+            fingerprint: self.cfg.mp_fingerprint.clone(),
+            mode: match self.cfg.mp_mode.as_str() {
+                "free" => servers::Mode::Free,
+                "story" => servers::Mode::Story,
+                _ => servers::Mode::Any,
+            },
+            ..Default::default()
+        };
+        let shown = if server.name.is_empty() { server.addr.clone() } else { server.name.clone() };
+        match id.as_str() {
+            "revivedmp" => (revived_env(&self.cfg, &self.mp_password), None, None),
+            "sixm" => match servers::sixm_request(&servers::sixm_data_dir(), &server) {
+                Ok(env) => (env, None, Some(format!("SixM joins {shown} once the game has loaded."))),
+                Err(e) => (vec![], None, Some(format!("SixM: {e}"))),
+            },
+            "vicelink" => {
+                let r = mods::target(inst).ok_or("no mods folder".to_string()).and_then(|t| servers::vicelink_prefill(&t.mods_dir.join("ViceLink").join("mp.ini"), &server.addr, &self.cfg.mp_name));
+                match r {
+                    Ok(()) => (vec![], None, Some(format!("Vice Link: press F11, then Join: {shown} is filled in."))),
+                    Err(e) => (vec![], None, Some(format!("Vice Link: {e}"))),
+                }
+            }
+            "vimp" => {
+                let r = mods::starter(&self.cfg, "vimp")
+                    .ok_or("vimp.exe is missing: download VI:MP again.".to_string())
+                    .and_then(|prog| {
+                        let layer = install::package_root(&inst.dir, p).ok_or("PortHub can't find the port's program.".to_string())?;
+                        Ok((prog, servers::vimp_args(&server.addr, &layer, exe, &self.cfg.mp_name, &self.mp_password)?))
+                    });
+                match r {
+                    Ok(start) => (vec![], Some(start), Some(format!("VI:MP is starting the game on {shown}."))),
+                    Err(e) => (vec![], None, Some(format!("VI:MP: {e}"))),
+                }
+            }
+            _ => (vec![], None, None),
+        }
     }
 
     /// Puts builds new on activity.wtf into the list, when PortHub can
@@ -807,6 +965,19 @@ impl App {
                     match r {
                         Ok(m) => self.say(m, GREEN),
                         Err(e) => self.say(format!("The test saves were not put in: {e}"), RED),
+                    }
+                }
+                Msg::Servers(id, r) => {
+                    let l = self.mp_lists.entry(id).or_default();
+                    l.busy = false;
+                    l.at = Some(Instant::now());
+                    match r {
+                        Ok(list) => {
+                            l.servers = list;
+                            l.live = true;
+                            l.error = None;
+                        }
+                        Err(e) => l.error = Some(e),
                     }
                 }
                 Msg::Ranking(r) => {
@@ -1485,6 +1656,23 @@ impl App {
                     Err(e) => self.say(e, YELLOW),
                 }
             }
+            Action::MpPick(id) => {
+                if self.cfg.mp_mod != id {
+                    self.cfg.mp_mod = id.clone();
+                    self.mp_filter.clear();
+                    self.mp_direct.clear();
+                    self.cfg.mp_server.clear();
+                    self.cfg.mp_server_name.clear();
+                    self.cfg.mp_fingerprint.clear();
+                    self.cfg.save();
+                }
+                self.fetch_servers(&id);
+            }
+            Action::MpRefresh => {
+                let id = self.cfg.mp_mod.clone();
+                self.fetch_servers(&id);
+            }
+            Action::MpJoin(s) => self.mp_join(*s),
             Action::AddModFile => {
                 if let Some(f) = browse_mod_file(&self.cfg.downloads()) {
                     match mods::add_custom(&self.cfg, &f) {
@@ -1997,9 +2185,18 @@ impl App {
             Some(pr) => mods::expand(&self.cfg, &pr.mods),
             None => mods::wanted(&self.cfg, id),
         };
-        let mp_env = if paired.iter().any(|m| m == "revivedmp") { revived_env(&self.cfg, &self.mp_password) } else { vec![] };
+        let (mp_env, through, mp_note) = self.mp_prepare(&paired, &inst, p, &exe);
+        if let Some(n) = mp_note {
+            note = Some(note.map_or(n.clone(), |x| format!("{x} {n}")));
+        }
         match launch::plan(p, &inst.dir, &exe, series_s, self.cfg.skip_intro, own_launcher, custom).and_then(|mut pl| {
             pl.env.extend(mp_env);
+            if let Some((prog, args)) = through {
+                pl.cwd = prog.parent().map_or(pl.cwd.clone(), std::path::Path::to_path_buf);
+                pl.program = prog;
+                pl.args = args;
+                pl.console = false;
+            }
             launch::start(&pl)
         }) {
             Ok(child) => {
@@ -4323,7 +4520,7 @@ impl App {
                     ui.label(RichText::new("Multiplayer").font(heading(24.0)).color(TEXT));
                     pill(ui, "PLAY WITH FRIENDS", PURPLE);
                 });
-                ui.label(RichText::new("Mods that let you play together on servers players run. Pair one with a port like any mod.").color(TEXT));
+                ui.label(RichText::new("Mods that let you play together on servers players run. Choose one, pick the port to play on, then Join a server.").color(TEXT));
                 ui.add_space(6.0);
                 egui::CollapsingHeader::new(RichText::new("🛡  Before you play with others").color(GREEN)).id_salt("mprules").show(ui, |ui| {
                     ui.label(RichText::new(MP_RULES).color(DIM).size(12.5));
@@ -4336,19 +4533,58 @@ impl App {
     }
 
     /// Settings a multiplayer mod reads when the game starts (none yet).
-    /// Where ReVIvedMP joins: handed to the game when it starts.
+    /// Multiplayer: which mod, which port, and which server to join.
     fn mp_settings(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        ui.add_space(8.0);
-        ui.label(RichText::new("ReVIvedMP (SixM): join a server").color(TEXT).strong());
-        ui.label(RichText::new("Set when ReVIvedMP is paired with the port you start. Leave the server empty to play alone.").color(DIM).size(12.5));
+        let all: Vec<&'static mods::ModDef> = mods::MODS.iter().filter(|m| m.multiplayer).collect();
+        if !all.iter().any(|m| m.id == self.cfg.mp_mod) {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Choose the multiplayer mod you want to play with:").color(TEXT).strong());
+        } else {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Your multiplayer mod").color(TEXT).strong());
+        }
+        ui.horizontal_wrapped(|ui| {
+            for m in &all {
+                let on = self.cfg.mp_mod == m.id;
+                let got = self.cfg.mods.contains_key(m.id);
+                let text = format!("{}{}", if on { "✔  " } else { "" }, m.name);
+                let b = egui::Button::new(RichText::new(text).color(if on { Color32::WHITE } else { TEXT }).strong())
+                    .fill(if on { PURPLE } else { CARD_HI })
+                    .min_size(vec2(120.0, 32.0));
+                let r = ui.add(b).on_hover_text(format!("{}{}", m.tagline, if got { "" } else { " (not downloaded yet)" }));
+                if r.clicked() && !on {
+                    actions.push(Action::MpPick(m.id.to_string()));
+                }
+            }
+        });
+        let Some(def) = mods::get(&self.cfg.mp_mod).filter(|d| d.multiplayer) else { return };
+        // The list is read the first time the section shows a mod.
+        if servers::list_url(def.id).is_some() && !self.mp_lists.contains_key(def.id) {
+            self.fetch_servers(def.id);
+        }
+        ui.label(RichText::new(def.tagline).color(DIM).size(12.5));
+        ui.add_space(6.0);
+
+        let ports = self.mp_ports(def.id);
         let mut changed = false;
         egui::Grid::new("mpjoin").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-            ui.label("Server");
-            let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.mp_server).desired_width(240.0).hint_text("e.g. 26.12.4.7 or 26.12.4.7:7777"));
-            if r.changed() {
-                self.cfg.mp_server.retain(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c));
-                self.cfg.mp_server.truncate(255);
-                changed = true;
+            ui.label("Play on");
+            if ports.is_empty() {
+                ui.label(RichText::new(format!("No installed port runs {}: install one under Ports.", def.name)).color(YELLOW));
+            } else {
+                if !ports.iter().any(|(p, _)| *p == self.cfg.mp_port) {
+                    self.cfg.mp_port = ports[0].0.to_string();
+                    changed = true;
+                }
+                let now = ports.iter().find(|(p, _)| *p == self.cfg.mp_port).map_or("", |(_, n)| *n);
+                egui::ComboBox::from_id_salt("mpport").selected_text(now).width(240.0).show_ui(ui, |ui| {
+                    for (id, name) in &ports {
+                        if ui.selectable_label(self.cfg.mp_port == *id, *name).clicked() {
+                            self.cfg.mp_port = id.to_string();
+                            changed = true;
+                        }
+                    }
+                });
             }
             ui.end_row();
             ui.label("Your name");
@@ -4358,22 +4594,128 @@ impl App {
                 changed = true;
             }
             ui.end_row();
-            ui.label("Password");
-            ui.add(egui::TextEdit::singleline(&mut self.mp_password).password(true).desired_width(240.0).hint_text("if the server has one (not saved)"));
-            ui.end_row();
+            if matches!(def.id, "revivedmp" | "vimp") {
+                ui.label("Password");
+                ui.add(egui::TextEdit::singleline(&mut self.mp_password).password(true).desired_width(240.0).hint_text("for a locked server (not saved)"));
+                ui.end_row();
+            }
         });
         if changed {
             self.cfg.save();
         }
-        if !self.cfg.mp_server.trim().is_empty() && revived_server(&self.cfg.mp_server).is_none() {
-            ui.label(RichText::new("That server address doesn't look right: use host or host:port.").color(YELLOW).size(12.5));
-        }
-        if let Some(dir) = self.cfg.mods.get("revivedmp").and_then(|m| m.dirs.first()).filter(|d| d.exists()) {
+        if !self.cfg.mods.contains_key(def.id) {
             ui.horizontal(|ui| {
-                if ui.button("📂  Open the server kit").on_hover_text("Run Host-Server.cmd there to host. Friends join over a VPN like Radmin or Hamachi.").clicked() {
-                    actions.push(Action::Open(dir.display().to_string()));
+                ui.label(RichText::new(format!("{} isn't downloaded yet.", def.name)).color(YELLOW));
+                if ui.button(format!("⬇  Download {}", def.name)).clicked() {
+                    actions.push(Action::InstallMod(def.id.to_string()));
                 }
             });
+        }
+        if !self.cfg.mp_server.is_empty() {
+            let shown = if self.cfg.mp_server_name.is_empty() { &self.cfg.mp_server } else { &self.cfg.mp_server_name };
+            ui.label(RichText::new(format!("Joins next: {shown}")).color(GREEN).size(12.5));
+        }
+        ui.add_space(8.0);
+
+        // The servers.
+        if servers::list_url(def.id).is_some() {
+            let host = servers::list_url(def.id).and_then(|u| u.split('/').nth(2)).unwrap_or("");
+            let (live, busy, error, at, count) = self
+                .mp_lists
+                .get(def.id)
+                .map(|l| (l.live, l.busy, l.error.clone(), l.at, l.servers.len()))
+                .unwrap_or((false, true, None, None, 0));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Servers").font(heading(18.0)).color(TEXT));
+                if live {
+                    pill(ui, &format!("LIVE · {count}"), GREEN);
+                } else {
+                    pill(ui, "OFFICIAL, BUILT IN", ORANGE);
+                }
+                if busy {
+                    ui.add(egui::Spinner::new().size(14.0));
+                } else if ui.small_button("⟳  Refresh").clicked() {
+                    actions.push(Action::MpRefresh);
+                }
+                ui.add(egui::TextEdit::singleline(&mut self.mp_filter).desired_width(170.0).hint_text("🔍 Find a server"));
+            });
+            let src = match (&error, live, at) {
+                (Some(e), _, _) => format!("The live list from {host} couldn't be read ({e}); these are the built-in official servers."),
+                (None, true, Some(t)) => format!("From {host}, read {} ago. Servers are run by players; only join ones you trust.", {
+                    let n = t.elapsed().as_secs();
+                    if n < 60 { format!("{n} s") } else { format!("{} min", n / 60) }
+                }),
+                _ => format!("Reading the live list from {host}..."),
+            };
+            ui.label(RichText::new(src).color(if error.is_some() { YELLOW } else { DIM }).size(12.0));
+            let needle = self.mp_filter.trim().to_lowercase();
+            let shown: Vec<servers::Server> = self
+                .mp_lists
+                .get(def.id)
+                .map(|l| l.servers.iter().filter(|s| needle.is_empty() || s.name.to_lowercase().contains(&needle)).cloned().collect())
+                .unwrap_or_default();
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().id_salt("mplist").min_scrolled_height(280.0).max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+                egui::Grid::new("mpservers").num_columns(4).striped(true).spacing([12.0, 6.0]).min_col_width(40.0).show(ui, |ui| {
+                    for s in &shown {
+                        ui.horizontal(|ui| {
+                            if s.official {
+                                pill(ui, "OFFICIAL", TEAL);
+                            }
+                            if s.locked {
+                                ui.label("🔒").on_hover_text("Needs a password");
+                            }
+                            let picked = self.cfg.mp_server == s.addr && (self.cfg.mp_server_name.is_empty() || self.cfg.mp_server_name == s.name);
+                            ui.label(RichText::new(&s.name).color(if picked { GREEN } else { TEXT })).on_hover_text(&s.addr);
+                        });
+                        let players = if s.max > 0 { format!("{} / {}", s.players, s.max) } else { s.players.to_string() };
+                        ui.label(RichText::new(players).color(DIM));
+                        ui.label(RichText::new(&s.version).color(DIM).size(12.0));
+                        if ui.add_enabled(self.running.is_none(), egui::Button::new(RichText::new("▶  Join").color(Color32::WHITE)).fill(PINK)).clicked() {
+                            actions.push(Action::MpJoin(Box::new(s.clone())));
+                        }
+                        ui.end_row();
+                    }
+                });
+                if shown.is_empty() {
+                    ui.label(RichText::new(if needle.is_empty() { "No servers are listed right now." } else { "No server by that name." }).color(DIM));
+                }
+            });
+        } else {
+            ui.label(
+                RichText::new(format!(
+                    "{} has no public server list: servers are run by friends, usually over a private VPN such as Radmin or Hamachi. Type the host's address below.",
+                    def.name
+                ))
+                .color(DIM)
+                .size(12.5),
+            );
+        }
+
+        // Direct connect (SixM checks servers by fingerprint, so its own F8 browser does that).
+        ui.add_space(8.0);
+        if def.id == "sixm" {
+            ui.label(RichText::new("A private SixM server: press F8 in the game, then Direct connect, with its address and fingerprint.").color(DIM).size(12.0));
+        } else {
+            ui.horizontal(|ui| {
+                ui.label("Direct connect");
+                let hint = if def.id == "revivedmp" { "e.g. 26.12.4.7 or 26.12.4.7:7777" } else { "host:port" };
+                ui.add(egui::TextEdit::singleline(&mut self.mp_direct).desired_width(220.0).hint_text(hint));
+                self.mp_direct.retain(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c));
+                self.mp_direct.truncate(255);
+                let addr = if def.id == "revivedmp" { revived_server(&self.mp_direct) } else { servers::good_addr(&self.mp_direct) };
+                if ui.add_enabled(addr.is_some() && self.running.is_none(), egui::Button::new("▶  Join")).clicked()
+                    && let Some(a) = addr
+                {
+                    actions.push(Action::MpJoin(Box::new(servers::Server { name: a.clone(), addr: a, ..Default::default() })));
+                }
+            });
+        }
+        if def.id == "revivedmp"
+            && let Some(dir) = self.cfg.mods.get("revivedmp").and_then(|m| m.dirs.first()).filter(|d| d.exists())
+            && ui.button("📂  Open the server kit").on_hover_text("Run Host-Server.cmd there to host. Friends join over a VPN like Radmin or Hamachi.").clicked()
+        {
+            actions.push(Action::Open(dir.display().to_string()));
         }
     }
 
