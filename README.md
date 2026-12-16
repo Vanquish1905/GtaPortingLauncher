@@ -116,6 +116,12 @@ newest release and finds what to start; if it doesn't start, choose the program 
 shared only as a chat or file-host link can't be added this way. **Remove from list** takes one off for good, and
 **Settings > Updates** turns adding off.
 
+**PortWatch VI ladder.** The **PortWatch VI · every effort** switch at the top of Ranking shows a second leaderboard:
+every effort to run GTA VI on PC (playable builds, recompilers, emulators, research), scored 0 to 100 the way
+[PortWatch VI](https://github.com/4lwayz/portwatch-vi) scores it: 10 the exe runs, 20 first frame, 30 menus, 40 in
+the world, 50 playable, then story, rendering, FPS and stability up to 100. Efforts whose repository was taken down
+and private builds are marked as such; filter by Playable, Still online or In PortHub.
+
 ### Discord
 
 PortHub shows what you play on your Discord profile ("In the launcher", or "Playing LarpCity" with how long, and
@@ -135,7 +141,9 @@ until you switch it back on. Before a paired port starts, PortHub copies the mod
 loads mods from (for most ports, a `mods` folder beside its own program; for larp builds with `series-s.cmd`, the
 release's own `mods` folder; so every port has its own set). When you
 untick it, PortHub takes out only the files it put there, puts back any file the mod had replaced, and leaves the mod's
-own settings. Mod updates are offered like port updates (installed by themselves only if you turn that on).
+own settings. When a downloaded mod has a new release, PortHub fetches it at start and the ports it loads in get the
+new files (untick **Update mods by themselves** in Mods to only be told); **Update all** takes every pending update at
+once.
 
 A mod is only listed if it is open source (code and licence public), is made for offline story mode, installs by
 copying files (no injector, no patched game files) and is published on its author's own release page:
@@ -152,6 +160,21 @@ Kerosene ships ViceHook itself, so PortHub won't pair both with one port, and it
 the same file. You can also add a mod you downloaded yourself (`.zip`, `.7z`, `.asi` or `.dll`) with **Add a mod from
 a file**. Nothing is ever put into your game folder. Mods are made by other people: PortHub does not check what they do
 in game. Never use mods or menus online.
+
+### Community mods
+
+Below PortHub's own list, **Community mods** shows mods players list on
+[PortWatch VI](https://github.com/4lwayz/portwatch-vi), read again at every start so new ones appear by themselves
+(untick **Add new community mods by themselves** to stop that; **Look for new mods** reads the list now). PortHub only
+takes open-source mods (MIT, GPL, Apache, MPL, BSD...) with a release that aren't archived and are copied into the
+mods folder: launchers, loaders, multiplayer mods (PortHub lists those itself) and anything that names Rockstar's or
+Xbox's services are left out. Each card says which builds players reported it working on. On Download, PortHub takes
+the release's `.zip` (or its loose `.asi`/`.dll`), refuses game files, and puts the shallowest `.asi` or `.dll` and
+everything beside it into the port's mods folder; a mod that comes only as an installer can't be set up this way.
+**Nobody at PortHub has reviewed these mods**: read a mod's page before you use it.
+
+Phone (iFruit) mods: FruitBasket is for the PS5 version only, and FruitBowl patches Vodka's files with scripts and has
+no licence, so neither fits PortHub's rules.
 
 ### Multiplayer
 

@@ -59,6 +59,9 @@ responsible for it, and can see the IP address of everyone who joins. The server
 mod's own list service as it publishes them (only their official servers are built in); PortHub does not check what
 a server runs. Only join servers run by people you trust.
 
+Community mods are read from PortWatch VI's public mod list and are not reviewed by PortHub at all: PortHub only
+filters them by licence, release and kind, and downloads them from their authors' own release pages when you ask.
+
 A mod's author can ask for their mod to be removed from PortHub's list by opening an issue.
 
 ## Shared saves
@@ -72,7 +75,8 @@ author can ask for it to be removed from PortHub's list by opening an issue.
 The Ranking page shows data read from activity.wtf's public build list. The ranks, scores, frame rates and notes are
 that site's and its players', not PortHub's; PortHub shows them as they are and does not check them. Builds PortHub adds to its
 list by itself from that site are installed from their authors' own release pages, like every other port, but nobody
-at PortHub has reviewed them; you can turn that off in Settings.
+at PortHub has reviewed them; you can turn that off in Settings. The PortWatch VI ladder is computed from PortWatch VI's
+public tracker data with that site's own scoring; the progress ratings in it are that site's, not PortHub's.
 
 ## Trademarks
 
