@@ -419,7 +419,7 @@ pub fn find_program(dir: &Path, names: &[&str]) -> Option<PathBuf> {
     fn walk(dir: &Path, names: &[&str], depth: u32) -> Option<PathBuf> {
         let entries: Vec<_> = fs::read_dir(dir).ok()?.flatten().collect();
         for name in names {
-            if let Some(e) = entries.iter().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name) && e.path().is_file()) {
+            if let Some(e) = entries.iter().find(|e| name_matches(&e.file_name().to_string_lossy(), name) && e.path().is_file()) {
                 return Some(e.path());
             }
         }
@@ -429,6 +429,16 @@ pub fn find_program(dir: &Path, names: &[&str]) -> Option<PathBuf> {
         entries.iter().filter(|e| e.path().is_dir()).find_map(|e| walk(&e.path(), names, depth - 1))
     }
     walk(dir, names, 4)
+}
+
+/// A file name against a pattern, ignoring case. One `*` in the pattern
+/// stands for any run of characters (e.g. `revived-*-lan.dll`).
+pub fn name_matches(name: &str, pattern: &str) -> bool {
+    let (name, pattern) = (name.to_ascii_lowercase(), pattern.to_ascii_lowercase());
+    match pattern.split_once('*') {
+        None => name == pattern,
+        Some((head, tail)) => name.len() >= head.len() + tail.len() && name.starts_with(head) && name.ends_with(tail),
+    }
 }
 
 /// The folder a package is started from: the one holding `configure.cmd`
@@ -447,6 +457,17 @@ pub fn package_root(dir: &Path, p: &Project) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn patterns_match_one_run_of_characters() {
+        use super::name_matches;
+        assert!(name_matches("revived-0.1.97-lan.dll", "revived-*-lan.dll"));
+        assert!(name_matches("ReVIved-0.1.97-LAN.dll", "revived-*-lan.dll"));
+        assert!(!name_matches("revived-lan.dl", "revived-*-lan.dll"));
+        assert!(!name_matches("revived-0.1.97-lan.dll.bak", "revived-*-lan.dll"));
+        assert!(name_matches("Larp.exe", "larp.exe"));
+        assert!(!name_matches("larp.exe2", "larp.exe"));
+    }
+
     #[test]
     fn zip_bombs_are_refused() {
         use std::io::Write;
