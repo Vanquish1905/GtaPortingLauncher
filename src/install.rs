@@ -58,26 +58,59 @@ pub fn fetch(asset: &github::Asset, checksums: Option<&github::Asset>, progress:
     fs::create_dir_all(&downloads).map_err(|e| format!("Could not make {}: {e}", downloads.display()))?;
 
     let part = downloads.join(format!("{}.part", safe_name(&asset.name)));
-    let mut resp = github::get(&asset.browser_download_url, None).map_err(|e| format!("Download failed: {e}"))?;
-    let total = resp
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok()?.parse().ok())
-        .unwrap_or(asset.size);
-    let mut reader = resp.body_mut().as_reader();
+    let host = asset.browser_download_url.split('/').nth(2).unwrap_or("the server").to_string();
     let mut out = fs::File::create(&part).map_err(|e| format!("Could not write {}: {e}", part.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
     let mut done = 0u64;
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| format!("Download interrupted: {e}"))?;
-        if n == 0 {
-            break;
+    let mut total = asset.size;
+    // A connection that is cut is tried again, going on where it stopped.
+    let mut tries = 0;
+    'tries: loop {
+        let err = 'once: {
+            let mut resp = match github::get_from(&asset.browser_download_url, None, done) {
+                Ok(r) => r,
+                Err(e) => break 'once (download_error(&e, &host), retryable(&e)),
+            };
+            let len: Option<u64> = resp.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok());
+            if done > 0 && resp.status().as_u16() != 206 {
+                // The server starts over: so does the file.
+                if let Err(e) = out.set_len(0).and_then(|_| std::io::Seek::rewind(&mut out)) {
+                    break 'once (format!("Could not write the download: {e}"), false);
+                }
+                hasher = Sha256::new();
+                done = 0;
+            }
+            if let Some(l) = len {
+                total = done + l;
+            }
+            let mut reader = resp.body_mut().as_reader();
+            loop {
+                let n = match reader.read(&mut buf) {
+                    Ok(n) => n,
+                    Err(e) => break 'once (format!("The download from {host} was cut off: {}", io_hint(&e)), true),
+                };
+                if n == 0 {
+                    break;
+                }
+                if let Err(e) = out.write_all(&buf[..n]) {
+                    break 'once (format!("Could not write the download (disk full?): {e}"), false);
+                }
+                hasher.update(&buf[..n]);
+                done += n as u64;
+                set(progress, if tries > 0 { "Downloading (again)" } else { "Downloading" }, done, total);
+            }
+            break 'tries;
+        };
+        let (msg, again) = err;
+        if !again || tries >= 3 {
+            drop(out);
+            let _ = fs::remove_file(&part);
+            return Err(msg);
         }
-        out.write_all(&buf[..n]).map_err(|e| format!("Could not write the download (disk full?): {e}"))?;
-        hasher.update(&buf[..n]);
-        done += n as u64;
-        set(progress, "Downloading", done, total);
+        tries += 1;
+        set(progress, "Connection lost, trying again", done, total);
+        std::thread::sleep(std::time::Duration::from_secs(2 * tries));
     }
     drop(out);
     let sha = hex::encode(hasher.finalize());
@@ -441,6 +474,36 @@ pub fn name_matches(name: &str, pattern: &str) -> bool {
     }
 }
 
+/// A failed download, in words: a connection this PC cut gets a hint.
+fn download_error(e: &ureq::Error, host: &str) -> String {
+    match e {
+        ureq::Error::StatusCode(code) => format!("Download failed: {host} answered {code}."),
+        ureq::Error::Io(io) => format!("Download from {host} failed: {}", io_hint(io)),
+        e => format!("Download from {host} failed: {e}"),
+    }
+}
+
+/// Worth another try: the connection, not the server's answer.
+fn retryable(e: &ureq::Error) -> bool {
+    !matches!(e, ureq::Error::StatusCode(c) if *c < 500 && *c != 408 && *c != 429)
+}
+
+/// An I/O error, with what to do when something on this PC cut it.
+fn io_hint(e: &std::io::Error) -> String {
+    use std::io::ErrorKind::*;
+    // 10053: the connection was aborted by software on this PC.
+    if e.raw_os_error() == Some(10053) || e.kind() == ConnectionAborted {
+        return format!(
+            "{e}. Something on this PC cut the connection: usually an antivirus's web protection or a firewall. \
+             Allow PortHub (or the download's site) there, or turn web protection off while it downloads."
+        );
+    }
+    if matches!(e.kind(), ConnectionReset | TimedOut | UnexpectedEof) {
+        return format!("{e}. The connection dropped; check your internet, or that no antivirus or VPN is in the way.");
+    }
+    e.to_string()
+}
+
 /// The folder a package is started from: the one holding `configure.cmd`
 /// or `bin\`, else the program's own.
 pub fn package_root(dir: &Path, p: &Project) -> Option<PathBuf> {
@@ -457,6 +520,69 @@ pub fn package_root(dir: &Path, p: &Project) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cut_download_goes_on_where_it_stopped() {
+        use std::io::{BufRead, BufReader, Write};
+        let _lock = crate::config::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("porthub-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // SAFETY: tests touching the environment hold ENV_LOCK.
+        unsafe {
+            std::env::set_var("LOCALAPPDATA", root.join("local"));
+            std::env::set_var("HOME", root.join("home"));
+        }
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let data = body.clone();
+        let server = std::thread::spawn(move || {
+            let mut ranges = vec![];
+            for (n, conn) in listener.incoming().take(2).enumerate() {
+                let mut conn = conn.unwrap();
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut from = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        from = v.trim().trim_end_matches('-').parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                ranges.push(from);
+                if n == 0 {
+                    // The whole file announced, half sent, then the line is cut.
+                    write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", data.len()).unwrap();
+                    conn.write_all(&data[..90_000]).unwrap();
+                } else {
+                    write!(conn, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\n\r\n", data.len() - from).unwrap();
+                    conn.write_all(&data[from..]).unwrap();
+                }
+            }
+            ranges
+        });
+        let asset = crate::github::Asset { name: "x.zip".into(), browser_download_url: format!("http://127.0.0.1:{port}/x.zip"), size: body.len() as u64, digest: None };
+        let progress: super::Shared = Default::default();
+        let (part, sha, _) = super::fetch(&asset, None, &progress).unwrap();
+        assert_eq!(std::fs::read(&part).unwrap(), body);
+        assert_eq!(sha, hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&body)));
+        let ranges = server.join().unwrap();
+        assert_eq!(ranges[0], 0);
+        assert!(ranges[1] > 0, "the second try asked for the rest");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_connection_cut_on_this_pc_says_what_to_do() {
+        let e = std::io::Error::from_raw_os_error(10053);
+        let e = if cfg!(windows) { e } else { std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "aborted") };
+        assert!(super::io_hint(&e).contains("antivirus"));
+        assert!(!super::retryable(&ureq::Error::StatusCode(404)));
+        assert!(super::retryable(&ureq::Error::StatusCode(503)));
+    }
+
     #[test]
     fn patterns_match_one_run_of_characters() {
         use super::name_matches;

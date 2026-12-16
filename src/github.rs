@@ -88,10 +88,19 @@ fn agent_webpki() -> ureq::Agent {
 /// A GET, tried with Windows' certificate check and, if the connection
 /// itself failed, once more with the built-in list.
 pub fn get(url: &str, accept: Option<&str>) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    get_from(url, accept, 0)
+}
+
+/// The same, from this byte on (a download that was cut off goes on where
+/// it stopped, if the server can).
+pub fn get_from(url: &str, accept: Option<&str>, from: u64) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
     let call = |a: ureq::Agent| {
         let mut r = a.get(url);
         if let Some(acc) = accept {
             r = r.header("Accept", acc);
+        }
+        if from > 0 {
+            r = r.header("Range", format!("bytes={from}-"));
         }
         r.call()
     };
