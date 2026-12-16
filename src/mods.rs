@@ -323,15 +323,15 @@ pub static MODS: &[ModDef] = &[
     },
     ModDef {
         id: "revivedmp",
-        name: "ReVIvedMP (SixM)",
+        name: "ReVIvedMP",
         owner: "ReVIvedMP",
         repo: "ReVIved-MP",
         host: Host::GitHub,
         license: "GPL-3.0",
         tagline: "Multiplayer: play LarpCity together on a server you or a friend runs",
-        about: "The open-source multiplayer mod that started as SixM. One player runs the server from the kit \
+        about: "An open-source multiplayer mod, a fork of an early SixM, for LAN-style games. One player runs the server from the kit \
                 (Host-Server.cmd, port 7777), usually over a private VPN such as Radmin or Hamachi, and everyone else \
-                joins it. Set the server, your name and the password under Multiplayer and PortHub hands them to the \
+                joins it. Type the host's address under Multiplayer and PortHub hands it, your name and the password to the \
                 game when it starts; with no server set the mod stays off. It never connects to Rockstar's or Xbox's \
                 services.",
         key: "F8",
