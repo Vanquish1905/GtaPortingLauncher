@@ -78,6 +78,9 @@ pub struct Variant {
     /// (`-`) hold.
     pub rules: &'static [&'static str],
     pub puts: &'static [Put],
+    /// Rules for a smaller file of the same release, taken when the main one
+    /// can't be downloaded (an antivirus cutting it, say).
+    pub fallback: &'static [&'static str],
 }
 
 pub struct ModDef {
@@ -172,11 +175,13 @@ pub static MODS: &[ModDef] = &[
         key: "F7 (Darner: F6, Vodka: F4)",
         variants: &[
             Variant {
+                fallback: &[],
                 families: &[Victory, Ocean, Darner],
                 rules: &["+kerosene", "+victory-darner", "+.zip"],
                 puts: &[put("Kerosene.asi", Take::Siblings, To::Mods(""))],
             },
             Variant {
+                fallback: &[],
                 families: &[Larp, Vodka],
                 rules: &["+kerosene", "+larp", "-victory", "+.zip"],
                 puts: &[put("Kerosene.asi", Take::Siblings, To::Mods("")), maybe("xinput1_4.dll", Take::File, To::Program)],
@@ -202,6 +207,7 @@ pub static MODS: &[ModDef] = &[
                 nothing in it touches online play.",
         key: "F4 (pad: RB + d-pad right)",
         variants: &[Variant {
+            fallback: &[],
             families: &[Victory, Ocean, Larp],
             rules: &["+vicehook", "+.zip"],
             puts: &[put("ViceHook.dll", Take::File, To::Mods("")), maybe("ViceMenu.asi", Take::File, To::Mods(""))],
@@ -225,6 +231,7 @@ pub static MODS: &[ModDef] = &[
                 and people, shared by every port. For single-player only.",
         key: "F8 (pad: RB + d-pad left)",
         variants: &[Variant {
+            fallback: &[],
             families: &[Darner, Victory, Larp, Vodka],
             rules: &["+worldsmith", "+.zip"],
             puts: &[put("worldsmith.dll", Take::File, To::Mods(""))],
@@ -249,6 +256,7 @@ pub static MODS: &[ModDef] = &[
                 replaces is backed up). For offline single-player.",
         key: "F4 or Insert (pad: RB + d-pad left)",
         variants: &[Variant {
+            fallback: &[],
             families: &[Victory, Larp],
             rules: &["+vise-runner-bundle", "+windows", "+.zip"],
             puts: &[put("vise_core.dll", Take::Siblings, To::Program)],
@@ -272,6 +280,7 @@ pub static MODS: &[ModDef] = &[
                 with it. PortHub pairs it on its own with the mods that need it.",
         key: "F5 (quick menu; pad: LB + RB)",
         variants: &[Variant {
+            fallback: &[],
             families: &[Darner, Larp],
             rules: &["+modsdk", "+runtime", "+.zip"],
             puts: &[put("modsdk.dll", Take::Siblings, To::Mods(""))],
@@ -295,6 +304,7 @@ pub static MODS: &[ModDef] = &[
                 pause-menu settings. Comes with the modsdk loader.",
         key: "F5 (pad: LB + RB)",
         variants: &[Variant {
+            fallback: &[],
             families: &[Darner, Larp],
             rules: &["+sdk_trainer", "+.zip"],
             puts: &[put("mod.toml", Take::Folder, To::Mods("modsdk\\mods"))],
@@ -320,6 +330,9 @@ pub static MODS: &[ModDef] = &[
                 every server is run by a player. Everyone in a session needs the same version.",
         key: "F11 (pad: RB + d-pad right)",
         variants: &[Variant {
+            // The UPDATE zip is the same without cloudflared.exe (only for
+            // hosting through a link), which some antivirus programs block.
+            fallback: &["+vicelink", "+update", "+.zip"],
             families: &[Larp, Vodka],
             rules: &["+vicelink", "+full", "+.zip"],
             puts: &[put("ViceLink.dll", Take::Siblings, To::Mods("")), maybe("cloudflared.exe", Take::File, To::Mods("ViceLink"))],
@@ -346,6 +359,7 @@ pub static MODS: &[ModDef] = &[
                 services.",
         key: "F8",
         variants: &[Variant {
+            fallback: &[],
             families: &[Larp],
             rules: &["+revived-", "+multiplayer-windows", "+.zip"],
             puts: &[put("revived-*-lan.dll", Take::File, To::Mods(""))],
@@ -372,6 +386,7 @@ pub static MODS: &[ModDef] = &[
                 load no mods.",
         key: "F8",
         variants: &[Variant {
+            fallback: &[],
             families: &[Larp, Vodka, Darner, Victory, Ocean],
             rules: &["+sixm-mod-", "+.zip"],
             puts: &[put("sixm.dll", Take::File, To::Mods("")), put("sixm_host.dll", Take::File, To::Mods(""))],
@@ -397,7 +412,7 @@ pub static MODS: &[ModDef] = &[
                 Free roam starts from a save of VI:MP's own, so your story save is not touched. It never connects \
                 to Rockstar's or Xbox's services.",
         key: "F2 (settings), F3 (players)",
-        variants: &[Variant { families: &[Larp, Vodka, Victory, Darner], rules: &["+vi-mp-v", "+-windows-x64", "+.zip", "-runtimes"], puts: &[] }],
+        variants: &[Variant { fallback: &[], families: &[Larp, Vodka, Victory, Darner], rules: &["+vi-mp-v", "+-windows-x64", "+.zip", "-runtimes"], puts: &[] }],
         requires: &[],
         // It brings its own ViceHook.
         conflicts: &["vicelink", "revivedmp", "sixm", "kerosene", "vicehook"],
@@ -507,9 +522,24 @@ pub fn install(def: &ModDef, releases: &[Release], progress: &Shared) -> Result<
             continue;
         }
         for a in &assets {
-            let (part, _sha, ok) = install::fetch(a, checksums.as_ref(), progress)?;
+            let (part, name, ok) = match install::fetch(a, checksums.as_ref(), progress) {
+                Ok((part, _, ok)) => (part, a.name.clone(), ok),
+                Err(e) => match rel.assets.iter().find(|x| !v.fallback.is_empty() && matches(&x.name, v.fallback)) {
+                    Some(alt) => match install::fetch(alt, checksums.as_ref(), progress) {
+                        Ok((part, _, ok)) => (part, alt.name.clone(), ok),
+                        Err(_) => {
+                            let _ = fs::remove_dir_all(&staging);
+                            return Err(e);
+                        }
+                    },
+                    None => {
+                        let _ = fs::remove_dir_all(&staging);
+                        return Err(e);
+                    }
+                },
+            };
             verified &= ok;
-            if let Err(e) = unpack(&part, &a.name, &out) {
+            if let Err(e) = unpack(&part, &name, &out) {
                 let _ = fs::remove_dir_all(&staging);
                 return Err(e);
             }
@@ -1078,6 +1108,8 @@ mod tests {
         assert!(v.multiplayer);
         assert!(matches("ViceLink-v0.22.0-FULL.zip", v.variants[0].rules));
         assert!(!matches("ViceLink-v0.22.0-UPDATE.zip", v.variants[0].rules));
+        assert!(matches("ViceLink-v0.22.0-UPDATE.zip", v.variants[0].fallback));
+        assert!(!matches("ViceLink-v0.22.0-FULL.zip", v.variants[0].fallback));
         assert!(!matches("ViceLink-v0.22.0-source.zip", v.variants[0].rules));
 
         let root = std::env::temp_dir().join(format!("porthub-vicelink-{}", std::process::id()));
@@ -1173,6 +1205,63 @@ mod tests {
         // Unpaired, it still goes.
         apply_to(&mut cfg, "larpcity", &inst, &[]).unwrap();
         assert!(!dll.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vice_link_falls_back_to_its_update_zip() {
+        use std::io::{BufRead, BufReader, Write};
+        let _lock = config::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("porthub-vlfall-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // SAFETY: tests touching the environment hold ENV_LOCK.
+        unsafe {
+            std::env::set_var("LOCALAPPDATA", root.join("local"));
+            std::env::set_var("HOME", root.join("home"));
+        }
+        // The UPDATE zip: Vice Link without cloudflared.exe.
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opt = zip::write::SimpleFileOptions::default();
+        zip.start_file("mods/ViceLink.dll", opt).unwrap();
+        zip.write_all(b"dll").unwrap();
+        zip.start_file("mods/ViceLink/rvas.json", opt).unwrap();
+        zip.write_all(b"{}").unwrap();
+        let update = zip.finish().unwrap().into_inner();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = update.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming().take(2) {
+                let mut conn = conn.unwrap();
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                loop {
+                    let mut l = String::new();
+                    reader.read_line(&mut l).unwrap();
+                    if l.trim().is_empty() {
+                        break;
+                    }
+                }
+                if first.contains("FULL") {
+                    // As if refused on the way (a 403 is not tried again).
+                    conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").unwrap();
+                } else {
+                    write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+                    conn.write_all(&body).unwrap();
+                }
+            }
+        });
+        let asset = |name: &str, size: u64| Asset { name: name.into(), browser_download_url: format!("http://127.0.0.1:{port}/{name}"), size, digest: None };
+        let rel = Release {
+            tag_name: "v0.22.0".into(),
+            assets: vec![asset("ViceLink-v0.22.0-source.zip", 1), asset("ViceLink-v0.22.0-FULL.zip", 9), asset("ViceLink-v0.22.0-UPDATE.zip", update.len() as u64)],
+            ..serde_json::from_str(r#"{"tag_name":"x"}"#).unwrap()
+        };
+        let got = install(get("vicelink").unwrap(), &[rel], &Default::default()).unwrap();
+        let dir = &got.dirs[0];
+        assert!(install::find_program(dir, &["ViceLink.dll"]).is_some());
+        assert!(install::find_program(dir, &["cloudflared.exe"]).is_none());
         let _ = fs::remove_dir_all(&root);
     }
 
