@@ -506,8 +506,11 @@ pub fn register(list: &[HubMod]) {
             repo: leak(&m.repo),
             host: Host::GitHub,
             license: leak(&m.licence),
-            tagline: leak(&format!("Community mod ({})", m.category)),
-            about: leak(&m.about),
+            tagline: leak(if m.about.is_empty() { "A community mod (no description)." } else { &m.about }),
+            about: leak(&format!(
+                "Listed on PortWatch VI ({}). PortHub puts its shallowest .asi or .dll and the files beside it into the port's mods folder. Nobody at PortHub has reviewed it: read its page first.",
+                m.category
+            )),
             key: "",
             variants: HUB_VARIANTS,
             requires: &[],

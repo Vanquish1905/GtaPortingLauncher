@@ -3065,10 +3065,7 @@ impl App {
                                 stat(ui, "STABILITY", e.stability, TEXT, None);
                             }
                             if e.stars > 0 {
-                                stat(ui, "STARS", &format!("★ {}", e.stars), TEXT, None);
-                            }
-                            if !e.approach.is_empty() {
-                                stat(ui, "APPROACH", &e.approach, TEXT, None);
+                                stat(ui, "STARS", &e.stars.to_string(), TEXT, None);
                             }
                         });
                         if !e.summary.is_empty() {
