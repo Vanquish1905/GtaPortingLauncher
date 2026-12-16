@@ -308,7 +308,31 @@ pub static MODS: &[ModDef] = &[
             puts: &[put("ViceLink.dll", Take::Siblings, To::Mods("")), maybe("cloudflared.exe", Take::File, To::Mods("ViceLink"))],
         }],
         requires: &[],
-        conflicts: &[],
+        conflicts: &["revivedmp"],
+        loader: false,
+        multiplayer: true,
+    },
+    ModDef {
+        id: "revivedmp",
+        name: "ReVIvedMP (SixM)",
+        owner: "ReVIvedMP",
+        repo: "ReVIved-MP",
+        host: Host::GitHub,
+        license: "GPL-3.0",
+        tagline: "Multiplayer: play LarpCity together on a server you or a friend runs",
+        about: "The open-source multiplayer mod that started as SixM. One player runs the server from the kit \
+                (Host-Server.cmd, port 7777), usually over a private VPN such as Radmin or Hamachi, and everyone else \
+                joins it. Set the server, your name and the password under Multiplayer and PortHub hands them to the \
+                game when it starts; with no server set the mod stays off. It never connects to Rockstar's or Xbox's \
+                services.",
+        key: "F8",
+        variants: &[Variant {
+            families: &[Larp],
+            rules: &["+revived-", "+multiplayer-windows", "+.zip"],
+            puts: &[put("revived-*-lan.dll", Take::File, To::Mods(""))],
+        }],
+        requires: &[],
+        conflicts: &["vicelink"],
         loader: false,
         multiplayer: true,
     },
@@ -999,6 +1023,35 @@ mod tests {
         got.dedup();
         let mods = port.join("mods");
         assert_eq!(got, vec![mods.join("ViceLink").join("cloudflared.exe"), mods.join("ViceLink").join("rvas.json"), mods.join("ViceLink.dll")]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn revived_takes_only_its_client_dll() {
+        let v = get("revivedmp").unwrap();
+        assert!(matches("ReVIved-0.1.97-Multiplayer-Windows.zip", v.variants[0].rules));
+        assert!(!matches("Source code.zip", v.variants[0].rules));
+        assert!(v.conflicts.contains(&"vicelink") && get("vicelink").unwrap().conflicts.contains(&"revivedmp"));
+
+        let root = std::env::temp_dir().join(format!("porthub-revived-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let port = root.join("port");
+        fs::create_dir_all(port.join("bin")).unwrap();
+        fs::write(port.join("bin").join("larp.exe"), b"exe").unwrap();
+        fs::write(port.join("series-s.cmd"), b"@echo off").unwrap();
+        let kit = root.join("dl");
+        fs::create_dir_all(kit.join("mods")).unwrap();
+        fs::create_dir_all(kit.join("server")).unwrap();
+        fs::write(kit.join("mods").join("revived-0.1.97-lan.dll"), b"dll").unwrap();
+        fs::write(kit.join("mods").join("README.md"), b"x").unwrap();
+        fs::write(kit.join("server").join("revived-server.exe"), b"exe").unwrap();
+        fs::write(kit.join("Host-Server.cmd"), b"@echo off").unwrap();
+        let mut cfg = Config::default();
+        cfg.mods.insert("revivedmp".into(), ModInstalled { tag: "v0.1.97".into(), dirs: vec![kit.clone()], ..Default::default() });
+        let inst = Installed { tag: "v1".into(), dir: port.clone(), asset: "x.zip".into(), sha256: String::new(), verified: false, installed_at: 0 };
+        let t = find_target(&inst).unwrap();
+        let got: Vec<PathBuf> = list_files(&cfg, "revivedmp", &t).unwrap().into_iter().map(|(_, d)| d).collect();
+        assert_eq!(got, vec![port.join("mods").join("revived-0.1.97-lan.dll")]);
         let _ = fs::remove_dir_all(&root);
     }
 

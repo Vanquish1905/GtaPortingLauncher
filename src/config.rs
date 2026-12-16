@@ -109,6 +109,10 @@ pub struct Config {
     pub check_self_on_start: bool,
     /// A PortHub build the player chose not to be asked about again.
     pub skip_self_build: u32,
+    /// ReVIvedMP: the server to join (host or host:port) and the name to play
+    /// under. Its password is never saved.
+    pub mp_server: String,
+    pub mp_name: String,
     /// Look for port updates again while open, every this many hours (0: only at start).
     pub check_every_hours: u32,
     /// Take test builds unless a project says otherwise.
@@ -179,6 +183,8 @@ impl Default for Config {
             delete_zip_after: false,
             check_self_on_start: true,
             skip_self_build: 0,
+            mp_server: String::new(),
+            mp_name: String::new(),
             check_every_hours: 6,
             prereleases_default: false,
             default_console: Console::Auto,

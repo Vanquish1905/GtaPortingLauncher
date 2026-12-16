@@ -240,6 +240,8 @@ struct App {
     /// The newer PortHub build the start-up check found, to ask about once.
     offer_self: Option<u32>,
     asked_self: bool,
+    /// ReVIvedMP's server password: kept in memory only, never written down.
+    mp_password: String,
     view: View,
     self_update: Option<Result<github::SelfUpdate, String>>,
     self_job: Option<install::Shared>,
@@ -285,6 +287,42 @@ struct App {
     ranking_busy: bool,
     ranking_sort: u8,
     ranking_filter: u8,
+}
+
+/// A ReVIvedMP server as host:port (port 7777 when none is given), or None
+/// when it isn't a plain host name or address.
+fn revived_server(s: &str) -> Option<String> {
+    let s = s.trim();
+    let (host, port) = if let Some(rest) = s.strip_prefix('[') {
+        let (h, after) = rest.split_once(']')?;
+        (format!("[{h}]"), after.strip_prefix(':').map(str::to_string))
+    } else {
+        match s.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') => (h.to_string(), Some(p.to_string())),
+            _ => (s.to_string(), None),
+        }
+    };
+    let ok_host = !host.is_empty() && host.len() <= 253 && host.chars().all(|c| c.is_ascii_alphanumeric() || ".-[]:".contains(c)) && !host.starts_with('-');
+    let port: u16 = match port {
+        Some(p) => p.parse().ok().filter(|&n| n > 0)?,
+        None => 7777,
+    };
+    ok_host.then(|| format!("{host}:{port}"))
+}
+
+/// What ReVIvedMP reads to join a server. Nothing when no server is set, so
+/// the mod stays off.
+fn revived_env(cfg: &Config, password: &str) -> Vec<(String, String)> {
+    let Some(server) = revived_server(&cfg.mp_server) else { return vec![] };
+    let mut env = vec![("REVIVED_SERVER".to_string(), server), ("REVIVED_ENABLED".to_string(), "1".to_string())];
+    let name: String = cfg.mp_name.trim().chars().take(24).collect();
+    if !name.is_empty() {
+        env.push(("REVIVED_NAME".into(), name));
+    }
+    if !password.is_empty() {
+        env.push(("REVIVED_PASSWORD".into(), password.to_string()));
+    }
+    env
 }
 
 fn main() -> eframe::Result {
@@ -372,6 +410,7 @@ impl App {
             confirm_unsupported: None,
             offer_self: None,
             asked_self: false,
+            mp_password: String::new(),
             view: View::Projects,
             self_update: None,
             self_job: None,
@@ -1954,7 +1993,15 @@ impl App {
         }
         let series_s = self.console_for(p) == Console::SeriesS;
         let custom = launch::Custom { program: self.cfg.program.get(id).map(String::as_str), args: self.cfg.args.get(id).map(String::as_str) };
-        match launch::plan(p, &inst.dir, &exe, series_s, self.cfg.skip_intro, own_launcher, custom).and_then(|pl| launch::start(&pl)) {
+        let paired = match &profile {
+            Some(pr) => mods::expand(&self.cfg, &pr.mods),
+            None => mods::wanted(&self.cfg, id),
+        };
+        let mp_env = if paired.iter().any(|m| m == "revivedmp") { revived_env(&self.cfg, &self.mp_password) } else { vec![] };
+        match launch::plan(p, &inst.dir, &exe, series_s, self.cfg.skip_intro, own_launcher, custom).and_then(|mut pl| {
+            pl.env.extend(mp_env);
+            launch::start(&pl)
+        }) {
             Ok(child) => {
                 self.running = Some((id.into(), child, Instant::now()));
                 self.play_since = Some(discord::now());
@@ -4281,7 +4328,7 @@ impl App {
                 egui::CollapsingHeader::new(RichText::new("🛡  Before you play with others").color(GREEN)).id_salt("mprules").show(ui, |ui| {
                     ui.label(RichText::new(MP_RULES).color(DIM).size(12.5));
                 });
-                self.mp_settings(ui);
+                self.mp_settings(ui, actions);
             });
             ui.add_space(14.0);
             self.mod_grid(ui, multi, actions);
@@ -4289,7 +4336,46 @@ impl App {
     }
 
     /// Settings a multiplayer mod reads when the game starts (none yet).
-    fn mp_settings(&self, _ui: &mut Ui) {}
+    /// Where ReVIvedMP joins: handed to the game when it starts.
+    fn mp_settings(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        ui.add_space(8.0);
+        ui.label(RichText::new("ReVIvedMP (SixM): join a server").color(TEXT).strong());
+        ui.label(RichText::new("Set when ReVIvedMP is paired with the port you start. Leave the server empty to play alone.").color(DIM).size(12.5));
+        let mut changed = false;
+        egui::Grid::new("mpjoin").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("Server");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.mp_server).desired_width(240.0).hint_text("e.g. 26.12.4.7 or 26.12.4.7:7777"));
+            if r.changed() {
+                self.cfg.mp_server.retain(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c));
+                self.cfg.mp_server.truncate(255);
+                changed = true;
+            }
+            ui.end_row();
+            ui.label("Your name");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.mp_name).desired_width(240.0).char_limit(24).hint_text("1 to 24 characters"));
+            if r.changed() {
+                self.cfg.mp_name.retain(|c| !c.is_control());
+                changed = true;
+            }
+            ui.end_row();
+            ui.label("Password");
+            ui.add(egui::TextEdit::singleline(&mut self.mp_password).password(true).desired_width(240.0).hint_text("if the server has one (not saved)"));
+            ui.end_row();
+        });
+        if changed {
+            self.cfg.save();
+        }
+        if !self.cfg.mp_server.trim().is_empty() && revived_server(&self.cfg.mp_server).is_none() {
+            ui.label(RichText::new("That server address doesn't look right: use host or host:port.").color(YELLOW).size(12.5));
+        }
+        if let Some(dir) = self.cfg.mods.get("revivedmp").and_then(|m| m.dirs.first()).filter(|d| d.exists()) {
+            ui.horizontal(|ui| {
+                if ui.button("📂  Open the server kit").on_hover_text("Run Host-Server.cmd there to host. Friends join over a VPN like Radmin or Hamachi.").clicked() {
+                    actions.push(Action::Open(dir.display().to_string()));
+                }
+            });
+        }
+    }
 
     /// Mod cards, two side by side when there is room.
     fn mod_grid(&self, ui: &mut Ui, shown: Vec<ModRow>, actions: &mut Vec<Action>) {
@@ -4972,5 +5058,37 @@ mod icon_file {
             ico.extend(img);
         }
         std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/porthub.ico"), ico).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod multiplayer {
+    use super::*;
+
+    #[test]
+    fn server_addresses_get_a_port() {
+        assert_eq!(revived_server("26.12.4.7").as_deref(), Some("26.12.4.7:7777"));
+        assert_eq!(revived_server(" 26.12.4.7:9000 ").as_deref(), Some("26.12.4.7:9000"));
+        assert_eq!(revived_server("my-host.example").as_deref(), Some("my-host.example:7777"));
+        assert_eq!(revived_server("[fe80::1]:7000").as_deref(), Some("[fe80::1]:7000"));
+        assert_eq!(revived_server("host:0"), None);
+        assert_eq!(revived_server("host:99999"), None);
+        assert_eq!(revived_server("bad host"), None);
+        assert_eq!(revived_server("-x"), None);
+        assert_eq!(revived_server(""), None);
+    }
+
+    #[test]
+    fn nothing_is_passed_without_a_server() {
+        let mut cfg = Config::default();
+        cfg.mp_name = "Tommy".into();
+        assert!(revived_env(&cfg, "pw").is_empty());
+        cfg.mp_server = "10.0.0.2".into();
+        let env = revived_env(&cfg, "pw");
+        assert!(env.contains(&("REVIVED_SERVER".into(), "10.0.0.2:7777".into())));
+        assert!(env.contains(&("REVIVED_ENABLED".into(), "1".into())));
+        assert!(env.contains(&("REVIVED_NAME".into(), "Tommy".into())));
+        assert!(env.contains(&("REVIVED_PASSWORD".into(), "pw".into())));
+        assert!(!revived_env(&cfg, "").iter().any(|(k, _)| k == "REVIVED_PASSWORD"));
     }
 }
