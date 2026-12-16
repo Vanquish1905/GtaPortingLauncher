@@ -530,13 +530,28 @@ fn find_target(inst: &Installed) -> Option<Target> {
             also: root_mods.into_iter().chain([local("victory\\mods")]).collect(),
             program_dir,
         },
-        Larp | Vodka => Target {
-            family,
-            mods_dir: program_dir.join("mods"),
-            shared: false,
-            also: root_mods.into_iter().chain([local("larp\\mods")]).collect(),
-            program_dir,
-        },
+        Larp | Vodka => {
+            // A larp release keeps larp.exe in bin\ and loads mods from the
+            // folder above (the one with series-s.cmd): that is where its
+            // mods go, as larp itself and the mods' own installers do it.
+            let root = program_dir.parent().filter(|r| in_bin && (r.join("series-s.cmd").is_file() || r.join("series-x.cmd").is_file()));
+            match root {
+                Some(r) => Target {
+                    family,
+                    mods_dir: r.join("mods"),
+                    shared: false,
+                    also: [program_dir.join("mods"), local("larp\\mods")].into(),
+                    program_dir,
+                },
+                None => Target {
+                    family,
+                    mods_dir: program_dir.join("mods"),
+                    shared: false,
+                    also: root_mods.into_iter().chain([local("larp\\mods")]).collect(),
+                    program_dir,
+                },
+            }
+        }
     };
     Some(t)
 }
@@ -901,6 +916,23 @@ mod tests {
         assert!(!matches("VISE-Developer-SDK-1.4.0-windows-x64.zip", get("vise").unwrap().variants[0].rules));
         assert!(matches("modsdk-1.6.0-runtime.zip", get("modsdk").unwrap().variants[0].rules));
         assert!(!matches("modsdk-1.6.0-sdk.zip", get("modsdk").unwrap().variants[0].rules));
+    }
+
+    #[test]
+    fn larp_mods_go_beside_series_s_cmd() {
+        let root = std::env::temp_dir().join(format!("porthub-larproot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(root.join("bin").join("larp.exe"), b"exe").unwrap();
+        let inst = Installed { tag: "v1".into(), dir: root.clone(), asset: "x.zip".into(), sha256: String::new(), verified: false, installed_at: 0 };
+        // Without larp's start scripts: beside the program, as before.
+        assert_eq!(find_target(&inst).unwrap().mods_dir, root.join("bin").join("mods"));
+        // A larp release: the folder with series-s.cmd.
+        fs::write(root.join("series-s.cmd"), b"@echo off").unwrap();
+        let t = find_target(&inst).unwrap();
+        assert_eq!(t.mods_dir, root.join("mods"));
+        assert!(t.also.contains(&root.join("bin").join("mods")));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
