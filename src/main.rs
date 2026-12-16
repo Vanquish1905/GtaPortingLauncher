@@ -3036,7 +3036,7 @@ impl App {
                                 ui.label(RichText::new(&e.name).font(heading(18.0)).color(TEXT)).on_hover_text("A private build: no public code, so it is not ranked");
                             } else {
                                 ui.hyperlink_to(RichText::new(&e.name).font(heading(18.0)).color(TEXT), format!("https://github.com/{}", e.repo))
-                                    .on_hover_text(format!("Open github.com/{}", e.repo));
+                                    .on_hover_text(if e.approach.is_empty() { format!("Open github.com/{}", e.repo) } else { format!("{}: open github.com/{}", e.approach, e.repo) });
                             }
                             ui.add_space(4.0);
                             pill(ui, &e.reached.to_uppercase(), if e.playable { GREEN } else { YELLOW });
