@@ -8,6 +8,7 @@ mod config;
 mod game;
 mod github;
 mod install;
+mod ladder;
 mod launch;
 mod discord;
 mod dpi;
@@ -70,6 +71,7 @@ enum Msg {
     PackDone(Result<Profile, String>),
     PackShared(Result<String, String>),
     Ranking(Result<Vec<ranking::Entry>, String>),
+    Ladder(Result<Vec<ladder::Effort>, String>),
     /// A multiplayer mod's public server list.
     Servers(String, Result<Vec<servers::Server>, String>),
 }
@@ -197,6 +199,8 @@ enum Action {
     PackShared(String),
     /// Read the activity.wtf ranking again now.
     RefreshRanking,
+    RankSource(u8),
+    RefreshLadder,
     /// Take a port off the list, or bring it back.
     HidePort(String),
     ShowPort(String),
@@ -304,6 +308,13 @@ struct App {
     pack_port: String,
     ranking: Vec<ranking::Entry>,
     ranking_at: Option<Instant>,
+    /// 0: activity.wtf, 1: PortWatch VI's ladder.
+    rank_source: u8,
+    ladder: Vec<ladder::Effort>,
+    ladder_busy: bool,
+    ladder_err: Option<String>,
+    ladder_at: Option<Instant>,
+    ladder_filter: u8,
     ranking_err: Option<String>,
     ranking_busy: bool,
     ranking_sort: u8,
@@ -483,6 +494,12 @@ impl App {
             pack_port: String::new(),
             ranking: vec![],
             ranking_at: None,
+            rank_source: 0,
+            ladder: vec![],
+            ladder_busy: false,
+            ladder_err: None,
+            ladder_at: None,
+            ladder_filter: 0,
             ranking_err: None,
             ranking_busy: false,
             ranking_sort: 0,
@@ -589,6 +606,18 @@ impl App {
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Ranking(ranking::fetch()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn fetch_ladder(&mut self) {
+        if self.ladder_busy {
+            return;
+        }
+        self.ladder_busy = true;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Ladder(ladder::fetch()));
             ctx.request_repaint();
         });
     }
@@ -1068,6 +1097,17 @@ impl App {
                             self.ranking_err = None;
                         }
                         Err(e) => self.ranking_err = Some(e),
+                    }
+                }
+                Msg::Ladder(r) => {
+                    self.ladder_busy = false;
+                    self.ladder_at = Some(Instant::now());
+                    match r {
+                        Ok(list) => {
+                            self.ladder = list;
+                            self.ladder_err = None;
+                        }
+                        Err(e) => self.ladder_err = Some(e),
                     }
                 }
                 Msg::PackInfo(id, r) => {
@@ -1881,6 +1921,13 @@ impl App {
                 });
             }
             Action::PackPort(port) => self.pack_port = port,
+            Action::RankSource(n) => {
+                self.rank_source = n;
+                if n == 1 && self.ladder.is_empty() {
+                    self.fetch_ladder();
+                }
+            }
+            Action::RefreshLadder => self.fetch_ladder(),
             Action::RefreshRanking => {
                 if !self.ranking_busy {
                     self.fetch_ranking();
@@ -2900,7 +2947,192 @@ impl App {
     }
 
     /// Every build activity.wtf ranks, live: score, average FPS, stability.
+    /// PortWatch VI's ladder: every effort scored 0-100.
+    fn ladder_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("PORT LADDER").font(heading(26.0)).color(TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add_enabled(!self.ladder_busy, egui::Button::new(if self.ladder_busy { "⟳  Reading…" } else { "⟳  Refresh" })).clicked() {
+                    actions.push(Action::RefreshLadder);
+                }
+                let when = self.ladder_at.map_or("not read yet".to_string(), |t| {
+                    let m = t.elapsed().as_secs() / 60;
+                    if m == 0 { "read just now".into() } else { format!("read {m} min ago") }
+                });
+                ui.label(RichText::new(when).color(DIM).size(12.0));
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Every effort to run GTA VI on PC, scored as").color(DIM).size(12.5));
+            ui.hyperlink_to(RichText::new("PortWatch VI").size(12.5), ladder::PAGE);
+            ui.label(
+                RichText::new("does: 10 the exe runs, 20 first frame, 30 menus, 40 in the world, 50 playable, then story, rendering, FPS and stability up to 100.")
+                    .color(DIM)
+                    .size(12.5),
+            );
+        });
+        ui.add_space(8.0);
+        if let Some(e) = &self.ladder_err {
+            ui.label(RichText::new(format!("Could not read the ladder: {e}")).color(if self.ladder.is_empty() { RED } else { YELLOW }));
+        }
+        if self.ladder.is_empty() {
+            if self.ladder_busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Reading PortWatch VI…");
+                });
+            }
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            ui.label(RichText::new("Show").color(DIM).size(12.5));
+            for (i, l) in ["All", "Playable", "Still online", "In PortHub"].iter().enumerate() {
+                if chip(ui, l, self.ladder_filter == i as u8, true).clicked() {
+                    self.ladder_filter = i as u8;
+                }
+            }
+        });
+        ui.add_space(10.0);
+        let list: Vec<&ladder::Effort> = self
+            .ladder
+            .iter()
+            .filter(|e| match self.ladder_filter {
+                1 => e.playable,
+                2 => !e.gone,
+                3 => e.port.is_some(),
+                _ => true,
+            })
+            .collect();
+        if list.is_empty() {
+            ui.label(RichText::new("Nothing to show with this filter.").color(DIM));
+        }
+        for e in list {
+            let installed = e.port.is_some_and(|id| self.cfg.installed.contains_key(id));
+            let accent = match e.rank {
+                1 => ORANGE,
+                2 => PINK,
+                3 => PURPLE,
+                _ => LINE,
+            };
+            let resp = card(CARD).inner_margin(Margin { left: 18, right: 16, top: 14, bottom: 14 }).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let full = ui.available_width();
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    let (r, _) = ui.allocate_exact_size(vec2(46.0, 46.0), Sense::hover());
+                    let c = r.center();
+                    let podium = e.rank > 0 && e.rank <= 3;
+                    ui.painter().circle(c, 22.0, accent.gamma_multiply(if podium { 0.22 } else { 0.5 }), Stroke::new(1.5, if podium { accent } else { LINE }));
+                    let badge = if e.rank == 0 { "–".to_string() } else { e.rank.to_string() };
+                    ui.painter().text(c, egui::Align2::CENTER_CENTER, badge, heading(if e.rank < 10 { 20.0 } else { 17.0 }), if podium { accent } else { TEXT });
+                    let mid = (full - 46.0 - 130.0 - 28.0).max(200.0);
+                    ui.allocate_ui_with_layout(vec2(mid, 10.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_min_width(mid);
+                        ui.set_max_width(mid);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                            if e.repo.is_empty() {
+                                ui.label(RichText::new(&e.name).font(heading(18.0)).color(TEXT)).on_hover_text("A private build: no public code, so it is not ranked");
+                            } else {
+                                ui.hyperlink_to(RichText::new(&e.name).font(heading(18.0)).color(TEXT), format!("https://github.com/{}", e.repo))
+                                    .on_hover_text(format!("Open github.com/{}", e.repo));
+                            }
+                            ui.add_space(4.0);
+                            pill(ui, &e.reached.to_uppercase(), if e.playable { GREEN } else { YELLOW });
+                            if !e.tier.is_empty() {
+                                pill(ui, &e.tier.to_uppercase(), if e.tier == "tracked" { TEAL } else { DIM });
+                            }
+                            if e.repo.is_empty() {
+                                pill(ui, "PRIVATE", PURPLE);
+                            }
+                            if e.gone {
+                                pill(ui, "TAKEN DOWN", RED).on_hover_text("Its repository is no longer online");
+                            }
+                            for g in &e.gpu {
+                                let l = g.to_ascii_lowercase();
+                                pill(ui, &g.to_uppercase(), if l == "nvidia" { GREEN } else if l == "amd" { RED } else { DIM });
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(22.0, 8.0);
+                            stat(ui, "SCORE", &format!("{:.0}", e.score), TEXT, Some((e.score / 100.0) as f32)).on_hover_text("PortWatch VI's score out of 100");
+                            if e.playable {
+                                stat(ui, "AVG FPS", &if e.fps > 0.0 { format!("{:.0}", e.fps) } else { "–".into() }, TEXT, Some((e.fps / 30.0).min(1.0) as f32));
+                                stat(ui, "STORY", &format!("{:.0}%", e.story * 100.0), TEXT, Some(e.story as f32));
+                                stat(ui, "RENDERING", &format!("{:.0}%", e.render * 100.0), TEXT, Some(e.render as f32));
+                                stat(ui, "STABILITY", e.stability, TEXT, None);
+                            }
+                            if e.stars > 0 {
+                                stat(ui, "STARS", &format!("★ {}", e.stars), TEXT, None);
+                            }
+                            if !e.approach.is_empty() {
+                                stat(ui, "APPROACH", &e.approach, TEXT, None);
+                            }
+                        });
+                        if !e.summary.is_empty() {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(&e.summary).color(DIM).size(12.0));
+                        }
+                    });
+                    ui.allocate_ui_with_layout(vec2(130.0, 46.0), Layout::top_down(Align::Center), |ui| {
+                        ui.set_width(130.0);
+                        ui.add_space(4.0);
+                        match e.port {
+                            Some(id) => {
+                                let (text, fill) = if installed { ("Open", CARD_HI) } else { ("Get it", PINK.gamma_multiply(0.85)) };
+                                let b = egui::Button::new(RichText::new(text).color(Color32::WHITE).strong()).fill(fill).min_size(vec2(120.0, 34.0));
+                                if ui.add(b).on_hover_text("Open it in PortHub").clicked() {
+                                    if self.cfg.hidden_ports.contains(id) {
+                                        actions.push(Action::ShowPort(id.into()));
+                                    }
+                                    actions.push(Action::Select(id.into()));
+                                    actions.push(Action::View(View::Projects));
+                                }
+                                if installed {
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new("✔ Installed").color(GREEN).size(12.0));
+                                }
+                            }
+                            None => {
+                                ui.label(RichText::new("Not in PortHub").color(DIM).size(12.0))
+                                    .on_hover_text("No release PortHub can install: a research effort, private, or taken down");
+                            }
+                        }
+                    });
+                });
+            });
+            let edge = if installed { GREEN } else { accent };
+            if installed || (e.rank > 0 && e.rank <= 3) {
+                let r = resp.response.rect;
+                ui.painter().rect_filled(egui::Rect::from_min_max(r.left_top() + vec2(0.0, 12.0), r.left_bottom() + vec2(3.0, -12.0)), CornerRadius::same(2), edge);
+            }
+            ui.add_space(8.0);
+        }
+    }
+
     fn ranking_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            ui.label(RichText::new("Leaderboard").color(DIM).size(12.5));
+            for (i, (l, tip)) in [
+                ("activity.wtf · builds", "Playable builds, ranked by score, FPS, stability and fidelity"),
+                ("PortWatch VI · every effort", "Every effort to run GTA VI on PC, on one ladder from \"the exe runs\" to the whole game"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                if chip(ui, l, self.rank_source == i as u8, true).on_hover_text(*tip).clicked() {
+                    actions.push(Action::RankSource(i as u8));
+                }
+            }
+        });
+        ui.add_space(8.0);
+        if self.rank_source == 1 {
+            self.ladder_view(ui, actions);
+            return;
+        }
         ui.horizontal(|ui| {
             ui.label(RichText::new("LIVE RANKING").font(heading(26.0)).color(TEXT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
