@@ -495,7 +495,12 @@ pub fn register(list: &[HubMod]) {
         if MODS.iter().any(|d| d.id == id) {
             continue;
         }
-        let same = |d: &&ModDef| d.name == m.name && d.owner == m.owner && d.repo == m.repo && d.about == m.about;
+        let tagline = if m.about.is_empty() { "A community mod (no description)." } else { m.about.as_str() };
+        let about = format!(
+            "Listed on PortWatch VI ({}). PortHub puts its shallowest .asi or .dll and the files beside it into the port's mods folder. Nobody at PortHub has reviewed it: read its page first.",
+            m.category
+        );
+        let same = |d: &&ModDef| d.name == m.name && d.owner == m.owner && d.repo == m.repo && d.tagline == tagline && d.about == about && d.license == m.licence;
         if h.iter().any(|d| d.id == id && same(d)) {
             continue;
         }
@@ -506,11 +511,8 @@ pub fn register(list: &[HubMod]) {
             repo: leak(&m.repo),
             host: Host::GitHub,
             license: leak(&m.licence),
-            tagline: leak(if m.about.is_empty() { "A community mod (no description)." } else { &m.about }),
-            about: leak(&format!(
-                "Listed on PortWatch VI ({}). PortHub puts its shallowest .asi or .dll and the files beside it into the port's mods folder. Nobody at PortHub has reviewed it: read its page first.",
-                m.category
-            )),
+            tagline: leak(tagline),
+            about: leak(&about),
             key: "",
             variants: HUB_VARIANTS,
             requires: &[],
@@ -1505,9 +1507,16 @@ mod tests {
         assert!(is_hub(d) && !d.multiplayer && !d.loader);
         assert_eq!(d.url(), "https://github.com/alice/good-mod");
         assert!(all().iter().any(|m| m.id == "hub-menu"));
-        // Registering again does not add twice.
+        // Registering again does not add twice, nor make a new copy.
+        let before = get("hub-menu").unwrap() as *const ModDef;
         register(&got);
         assert_eq!(all().iter().filter(|m| m.id == "hub-menu").count(), 1);
+        assert_eq!(get("hub-menu").unwrap() as *const ModDef, before, "an unchanged entry is kept");
+        // A changed entry replaces it.
+        let mut changed = got.clone();
+        changed[0].about = "A better menu.".into();
+        register(&changed);
+        assert_eq!(get("hub-menu").unwrap().tagline, "A better menu.");
     }
 
     #[test]
