@@ -490,6 +490,7 @@ fn leak(s: &str) -> &'static str {
 /// replaces the old one, one no longer listed goes).
 pub fn register(list: &[HubMod]) {
     let Ok(mut h) = HUB.write() else { return };
+    let list: Vec<&HubMod> = list.iter().filter(|m| !crate::catalog::blocked("github.com", &m.owner, &m.repo)).collect();
     h.retain(|d| list.iter().any(|m| d.id.strip_prefix("hub-") == Some(m.id.as_str())));
     for m in list {
         let id = format!("hub-{}", m.id);
@@ -582,6 +583,9 @@ pub fn from_portwatch(v: &serde_json::Value) -> Vec<HubMod> {
         // Nothing that reaches Rockstar's or Xbox's services.
         let words = format!("{full} {} {}", s(m, "name"), s(&gh, "lead")).to_ascii_lowercase();
         if ["xbox", "rockstar", "social club", "psn"].iter().any(|w| words.contains(w)) {
+            continue;
+        }
+        if crate::catalog::blocked("github.com", owner, repo) {
             continue;
         }
         let known = |d: &ModDef| d.owner.eq_ignore_ascii_case(owner) && d.repo.eq_ignore_ascii_case(repo);

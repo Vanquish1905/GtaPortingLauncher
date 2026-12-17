@@ -2064,6 +2064,10 @@ impl App {
             n.error = Some("The link must start with https://".into());
             return;
         }
+        if catalog::blocked_url(&page) {
+            n.error = Some("That repository was reported as malware: PortHub won't add it.".into());
+            return;
+        }
         let slug: String = name.to_ascii_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
         let slug = slug.trim_matches('-').to_string();
         let mut id = format!("custom-{}", if slug.is_empty() { "port" } else { &slug });

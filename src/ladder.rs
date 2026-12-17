@@ -155,6 +155,10 @@ pub fn parse(v: &Value) -> Vec<Effort> {
             continue;
         }
         let repo = e["repo"].as_str().map(str::trim).filter(|r| good_repo(r)).unwrap_or_default().to_string();
+        // A repository reported as malware is not listed at all.
+        if repo.split_once('/').is_some_and(|(o, r)| crate::catalog::blocked("github.com", o, r)) {
+            continue;
+        }
         let (score, reached, playable, story, render, fps, stab) = score(e);
         let stats = &e["stats"];
         let nuked = !e["nuked"].is_null() && e["nuked"]["keepScore"].as_bool() != Some(true);

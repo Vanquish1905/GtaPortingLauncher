@@ -1320,6 +1320,26 @@ pub fn set_custom(ports: &[crate::config::CustomPort]) {
     }
 }
 
+/// Repositories reported as malware: PortHub never adds, installs, lists
+/// or links them, whatever list names them.
+const BLOCKED: &[(&str, &str, &str)] = &[("github.com", "kelvaroq", "kelvaroq")];
+
+/// A repository PortHub must not touch (`host`, `owner`, `repo`, any case).
+pub fn blocked(host: &str, owner: &str, repo: &str) -> bool {
+    let repo = repo.trim_end_matches(".git");
+    BLOCKED.iter().any(|(h, o, r)| h.eq_ignore_ascii_case(host.trim_start_matches("www.")) && o.eq_ignore_ascii_case(owner) && r.eq_ignore_ascii_case(repo))
+}
+
+/// A link into a blocked repository (its page, releases or files).
+pub fn blocked_url(url: &str) -> bool {
+    let rest = url.trim().split_once("://").map_or(url.trim(), |(_, r)| r);
+    let mut parts = rest.split(['/', '?', '#']);
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(h), Some(o), Some(r)) => blocked(h, o, r),
+        _ => false,
+    }
+}
+
 /// Builds PortHub added by itself from activity.wtf's list.
 static SITE: std::sync::RwLock<Vec<&'static Project>> = std::sync::RwLock::new(Vec::new());
 
@@ -1328,6 +1348,7 @@ static SITE: std::sync::RwLock<Vec<&'static Project>> = std::sync::RwLock::new(V
 pub fn set_site(ports: &[crate::config::SitePort]) {
     let list = ports
         .iter()
+        .filter(|c| !blocked(&c.host, &c.owner, &c.repo))
         .filter(|c| {
             let key = format!("{}/{}/{}", c.host, c.owner, c.repo).to_ascii_lowercase();
             !PROJECTS.iter().any(|p| {

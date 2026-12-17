@@ -137,7 +137,7 @@ impl Entry {
         if self.kind == "github" && host != "github.com" {
             return None;
         }
-        if !public_host(host) {
+        if !public_host(host) || catalog::blocked(host, owner, repo) {
             return None;
         }
         Some((host.to_ascii_lowercase(), owner.to_string(), repo.to_string()))
@@ -192,6 +192,30 @@ mod tests {
         assert!(!l[2].fps_measured);
         assert_eq!(l[2].fps, Some(10.3));
         assert_eq!(l[2].addable(), None);
+    }
+
+    #[test]
+    fn a_repository_reported_as_malware_is_never_added_or_listed() {
+        use crate::catalog::{blocked, blocked_url};
+        assert!(blocked("github.com", "Kelvaroq", "kelvaroq.git"));
+        assert!(blocked_url("https://github.com/kelvaroq/kelvaroq/releases/latest"));
+        assert!(blocked_url("https://www.github.com/KELVAROQ/Kelvaroq"));
+        assert!(!blocked_url("https://github.com/kelvaroq/other"));
+        assert!(!blocked_url("https://git.gtahub.st/kelvaroq"));
+        // activity.wtf
+        let v: Value = serde_json::from_str(
+            r#"{"builds":[{"id":"kv","name":"kv","rank":1,"os":"windows","repo":{"key":"github.com/kelvaroq/kelvaroq","kind":"github","unavailableStatus":null},"removedAt":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parse(&v)[0].addable(), None);
+        // PortWatch VI's mods and ladder
+        let v: Value = serde_json::from_str(
+            r#"{"mods":[{"id":"kv","name":"kv","repo":"kelvaroq/kelvaroq","category":"fun","gh":{"licence":"MIT","release":{"tag":"v1"}}}],
+                "efforts":[{"id":"kv","name":"kv","repo":"kelvaroq/kelvaroq","gta":{"loads":1}}]}"#,
+        )
+        .unwrap();
+        assert!(crate::mods::from_portwatch(&v).is_empty());
+        assert!(crate::ladder::parse(&v).is_empty());
     }
 
     #[test]
