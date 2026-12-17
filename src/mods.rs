@@ -486,10 +486,11 @@ fn leak(s: &str) -> &'static str {
     Box::leak(s.to_string().into_boxed_str())
 }
 
-/// Makes the community mods known (kept for the session; a changed entry
-/// replaces the old one).
+/// Makes the community mods known: the list as it is now (a changed entry
+/// replaces the old one, one no longer listed goes).
 pub fn register(list: &[HubMod]) {
     let Ok(mut h) = HUB.write() else { return };
+    h.retain(|d| list.iter().any(|m| d.id.strip_prefix("hub-") == Some(m.id.as_str())));
     for m in list {
         let id = format!("hub-{}", m.id);
         if MODS.iter().any(|d| d.id == id) {
@@ -1475,6 +1476,8 @@ mod tests {
 
     #[test]
     fn portwatch_list_takes_only_safe_mods() {
+        // The community list is shared by the tests that register one.
+        let _lock = config::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let v: serde_json::Value = serde_json::from_str(
             r#"{"mods":[
             {"id":"good-mod","name":"Good\u0007 Mod","repo":"alice/good-mod","category":"fun",
@@ -1517,6 +1520,9 @@ mod tests {
         changed[0].about = "A better menu.".into();
         register(&changed);
         assert_eq!(get("hub-menu").unwrap().tagline, "A better menu.");
+        // One no longer listed goes.
+        register(&changed[..1]);
+        assert!(get("hub-good-mod").is_none() && get("hub-menu").is_some());
     }
 
     #[test]
