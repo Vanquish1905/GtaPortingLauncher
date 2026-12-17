@@ -73,7 +73,12 @@ pub fn fetch(asset: &github::Asset, checksums: Option<&github::Asset>, progress:
                 Err(e) => break 'once (download_error(&e, &host), retryable(&e)),
             };
             let len: Option<u64> = resp.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok());
-            if done > 0 && resp.status().as_u16() != 206 {
+            // A resumed answer must start where the file stopped.
+            let resumed = resp.status().as_u16() == 206 && {
+                let range = resp.headers().get("content-range").and_then(|v| v.to_str().ok()).unwrap_or("");
+                range.trim().strip_prefix("bytes ").is_some_and(|r| r.split('-').next() == Some(&done.to_string()))
+            };
+            if done > 0 && !resumed {
                 // The server starts over: so does the file.
                 if let Err(e) = out.set_len(0).and_then(|_| std::io::Seek::rewind(&mut out)) {
                     break 'once (format!("Could not write the download: {e}"), false);
@@ -99,6 +104,10 @@ pub fn fetch(asset: &github::Asset, checksums: Option<&github::Asset>, progress:
                 hasher.update(&buf[..n]);
                 done += n as u64;
                 set(progress, if tries > 0 { "Downloading (again)" } else { "Downloading" }, done, total);
+            }
+            // Closed before the end, without an error: try again from there.
+            if total > 0 && done < total {
+                break 'once (format!("The download from {host} stopped at {done} of {total} bytes."), true);
             }
             break 'tries;
         };
@@ -522,7 +531,28 @@ pub fn package_root(dir: &Path, p: &Project) -> Option<PathBuf> {
 mod tests {
     #[test]
     fn a_cut_download_goes_on_where_it_stopped() {
-        use std::io::{BufRead, BufReader, Write};
+        // The whole file announced, part sent, then the line is cut.
+        resumes(|conn, data| {
+            write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", data.len()).unwrap();
+            conn.write_all(&data[..90_000]).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_download_closed_early_without_its_length_goes_on_too() {
+        // No length given and the connection closed cleanly part way.
+        resumes(|conn, data| {
+            write!(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").unwrap();
+            conn.write_all(&data[..70_000]).unwrap();
+        });
+    }
+
+    use std::io::Write;
+
+    /// Serves a file whose first answer `first` cuts short, then the rest on
+    /// a ranged request, and checks the whole file arrives.
+    fn resumes(first: fn(&mut std::net::TcpStream, &[u8])) {
+        use std::io::{BufRead, BufReader};
         let _lock = crate::config::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("porthub-resume-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -553,11 +583,11 @@ mod tests {
                 }
                 ranges.push(from);
                 if n == 0 {
-                    // The whole file announced, half sent, then the line is cut.
-                    write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", data.len()).unwrap();
-                    conn.write_all(&data[..90_000]).unwrap();
+                    first(&mut conn, &data);
                 } else {
-                    write!(conn, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\n\r\n", data.len() - from).unwrap();
+                    let len = data.len();
+                    write!(conn, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{}/{len}\r\nContent-Length: {}\r\n\r\n", len - 1, len - from)
+                        .unwrap();
                     conn.write_all(&data[from..]).unwrap();
                 }
             }
