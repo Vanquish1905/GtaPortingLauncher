@@ -70,6 +70,9 @@ pub fn fetch(asset: &github::Asset, checksums: Option<&github::Asset>, progress:
         let err = 'once: {
             let mut resp = match github::get_from(&asset.browser_download_url, None, done) {
                 Ok(r) => r,
+                // Cut right after the last byte: nothing is left to fetch
+                // (the size and hash checks below still apply).
+                Err(ureq::Error::StatusCode(416)) if done > 0 && done == asset.size => break 'tries,
                 Err(e) => break 'once (download_error(&e, &host), retryable(&e)),
             };
             let len: Option<u64> = resp.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok());
@@ -547,6 +550,16 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_download_cut_after_its_last_byte_is_kept() {
+        // More announced than sent, so the line looks cut; the retry asks for
+        // the rest and there is none (416).
+        resumes(|conn, data| {
+            write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", data.len() + 1).unwrap();
+            conn.write_all(data).unwrap();
+        });
+    }
+
     use std::io::Write;
 
     /// Serves a file whose first answer `first` cuts short, then the rest on
@@ -584,6 +597,8 @@ mod tests {
                 ranges.push(from);
                 if n == 0 {
                     first(&mut conn, &data);
+                } else if from >= data.len() {
+                    write!(conn, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\n\r\n", data.len()).unwrap();
                 } else {
                     let len = data.len();
                     write!(conn, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{}/{len}\r\nContent-Length: {}\r\n\r\n", len - 1, len - from)
