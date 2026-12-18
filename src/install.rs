@@ -88,6 +88,10 @@ pub fn fetch(asset: &github::Asset, checksums: Option<&github::Asset>, progress:
                 }
                 hasher = Sha256::new();
                 done = 0;
+                // A part from elsewhere in the file is not its start: ask for the whole file.
+                if resp.status().as_u16() == 206 {
+                    break 'once (format!("{host} sent the wrong part of the file."), true);
+                }
             }
             if let Some(l) = len {
                 total = done + l;
@@ -558,6 +562,69 @@ mod tests {
             write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", data.len() + 1).unwrap();
             conn.write_all(data).unwrap();
         });
+    }
+
+    #[test]
+    fn a_wrong_part_is_not_taken_for_the_whole_file() {
+        use std::io::{BufRead, BufReader};
+        let _lock = crate::config::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("porthub-wrongpart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // SAFETY: tests touching the environment hold ENV_LOCK.
+        unsafe {
+            std::env::set_var("LOCALAPPDATA", root.join("local"));
+            std::env::set_var("HOME", root.join("home"));
+        }
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let data = body.clone();
+        let server = std::thread::spawn(move || {
+            let mut ranges = vec![];
+            for (n, conn) in listener.incoming().take(3).enumerate() {
+                let mut conn = conn.unwrap();
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut from = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        from = v.trim().trim_end_matches('-').parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                ranges.push(from);
+                let len = data.len();
+                match n {
+                    // Cut part way.
+                    0 => {
+                        write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").unwrap();
+                        conn.write_all(&data[..90_000]).unwrap();
+                    }
+                    // A part that starts somewhere else.
+                    1 => {
+                        let wrong = from + 1000;
+                        write!(conn, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {wrong}-{}/{len}\r\nContent-Length: {}\r\n\r\n", len - 1, len - wrong).unwrap();
+                        conn.write_all(&data[wrong..]).unwrap();
+                    }
+                    // Asked again from the start.
+                    _ => {
+                        write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").unwrap();
+                        conn.write_all(&data).unwrap();
+                    }
+                }
+            }
+            ranges
+        });
+        // No size and no hash published: nothing else would catch a bad file.
+        let asset = crate::github::Asset { name: "y.zip".into(), browser_download_url: format!("http://127.0.0.1:{port}/y.zip"), size: 0, digest: None };
+        let (part, _, _) = super::fetch(&asset, None, &Default::default()).unwrap();
+        assert_eq!(std::fs::read(&part).unwrap(), body);
+        let ranges = server.join().unwrap();
+        assert_eq!(ranges[2], 0, "the third try asked for the whole file");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     use std::io::Write;
